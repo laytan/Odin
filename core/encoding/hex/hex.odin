@@ -11,7 +11,7 @@ import "core:strings"
 	Made available under Odin's license.
 
 	List of contributors:
-		Laytan Laats:    Initial implementation.
+		Laytan Laats:    Initial implementation, `encode_into_buffer`, `encode_uppoer_into_buffer`.
 		Jeroen van Rijn: `encode_upper`, `encode_upper_into_writer`, documentation.
 		mo:              `decode_into_buffer`.
 		bplu4t2f:        Error handling.
@@ -35,14 +35,37 @@ encode :: proc(src: []byte, allocator := context.allocator, loc := #caller_locat
 	if len(src) > max(int) / 2 {
 		return nil, .Out_Of_Memory
 	}
+
 	res = make([]byte, len(src) * 2, allocator, loc) or_return
-	#no_bounds_check for i, j := 0, 0; i < len(src); i += 1 {
+	res = encode_into_buffer(dst, src, loc)
+	return
+}
+
+/*
+Encodes a byte slice into a lowercase hex sequence buffer
+
+The size of `dst` must be at least twice the size as `src`.
+
+Inputs:
+- dst: The `[]byte` to write into
+- src: The `[]byte` to be hex-encoded
+
+Returns: The hex-encoded result and a bool indicating if `dst` was big enough
+*/
+encode_into_buffer :: proc(dst, src: []byte) -> ([]byte, bool) #optional_ok {
+	if len(dst) < len(src)*2 {
+		return
+	}
+
+	j := 0
+	#no_bounds_check for i := 0; i < len(src); i += 1 {
 		v := src[i]
-		res[j]   = LOWER[v>>4]
-		res[j+1] = LOWER[v&0x0f]
+		dst[j]   = LOWER[v>>4]
+		dst[j+1] = LOWER[v&0x0f]
 		j += 2
 	}
-	return
+
+	return dst[:j]
 }
 
 /*
@@ -77,14 +100,37 @@ encode_upper :: proc(src: []byte, allocator := context.allocator, loc := #caller
 	if len(src) > max(int) / 2 {
 		return nil, .Out_Of_Memory
 	}
+
 	res = make([]byte, len(src) * 2, allocator, loc) or_return
-	#no_bounds_check for i, j := 0, 0; i < len(src); i += 1 {
+	res = encode_upper_into(dst, src, loc)
+	return
+}
+
+/*
+Encodes a byte slice into an uppercase hex sequence buffer
+
+The size of `dst` must be at least twice the size as `src`.
+
+Inputs:
+- dst: The `[]byte` to write into
+- src: The `[]byte` to be hex-encoded
+
+Returns: The hex-encoded result and a bool indicating if `dst` was big enough
+*/
+encode_upper_into_buffer :: proc(dst, src: []byte) -> ([]byte, bool) #optional_ok {
+	if len(dst) < len(src)*2 {
+		return
+	}
+
+	j := 0
+	#no_bounds_check for i := 0; i < len(src); i += 1 {
 		v := src[i]
-		res[j]   = UPPER[v>>4]
-		res[j+1] = UPPER[v&0x0f]
+		dst[j]   = UPPER[v>>4]
+		dst[j+1] = UPPER[v&0x0f]
 		j += 2
 	}
-	return
+
+	return dst[:j]
 }
 
 /*

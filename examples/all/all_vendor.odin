@@ -15,6 +15,7 @@ package all
 @(require) import "vendor:raylib"
 @(require) import "vendor:raylib/rlgl"
 @(require) import "vendor:zlib"
+@(require) import "vendor:openssl"
 
 @(require) import "vendor:sdl2"
 @(require) import "vendor:sdl2/net"
