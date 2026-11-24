@@ -189,9 +189,11 @@ __tick :: proc(l: ^Event_Loop, timeout: time.Duration) -> (err: General_Error) {
 		}
 	}
 
+	oob_n := 0
 	for {
 		op := (^Operation)(mpsc_dequeue(&l.completed_oob))
 		if op == nil { break }
+		oob_n += 1
 		handle_completed(op)
 	}
 
@@ -220,6 +222,9 @@ __tick :: proc(l: ^Event_Loop, timeout: time.Duration) -> (err: General_Error) {
 		// The drains can add timeouts, and `timeout_exec` only puts those in
 		// `l.timeouts` without posting anything
 		actual_timeout = compute_timeout(l, timeout, check_timeouts(l))
+		if queue.len(l.completed) > 0 {
+			sync.atomic_store_explicit(&l.state, .Working, .Relaxed)
+		}
 	}
 
 	for {
@@ -821,7 +826,7 @@ _associate_socket :: proc(socket: Any_Socket, l: ^Event_Loop) -> Association_Err
 }
 
 @(private="package")
-_wake_up :: proc(l: ^Event_Loop) {
+_wake_up :: proc "contextless" (l: ^Event_Loop) {
 	_, exchanged := sync.atomic_compare_exchange_strong(&l.state, .Sleeping, .Waking)
 	if exchanged {
 		win.QueueUserAPC(proc "system" (Parameter: win.ULONG_PTR) {}, l.thread, 0)
