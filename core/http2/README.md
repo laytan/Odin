@@ -119,7 +119,8 @@
   - [ ] move `core/http2` into `core/net/http/server`
     - Update `core/websocket/server.odin`, `core/http2/examples/`, and `tests/core/net/http/` to the new package paths.
  - [ ] rebase onto master and remove non-http-server packages (first pr will just be the http server)
-     - [ ] After rebase I think a mutex was added to the mpsc queue in core/nbio, we added a server_shutdown version that is signal-safe but is no longer if there is a mutex
+     - [x] Do the rebase
+     - [x] After rebase I think a mutex was added to the mpsc queue in core/nbio, we added a server_shutdown version that is signal-safe but is no longer if there is a mutex
      - [ ] squash commits
 - [ ] Run the tests under -sanitize:thread and find actual issues and non-issues, see if we can make the non-issues not happen anymore.
 

@@ -6,7 +6,6 @@ import "base:runtime"
 import "base:sanitizer"
 
 import "core:container/xar"
-import "core:io"
 import "core:log"
 import "core:nbio"
 import "core:os"
@@ -540,7 +539,7 @@ Example:
 
 	terminal.set_termination_handler(proc "contextless" (server: rawptr) -> bool {
 		return http.server_shutdown_async((^http.Server)(server))
-	}, &server)
+	}, rawptr(&server))
 */
 server_shutdown_async :: proc "contextless" (s: ^Server) -> bool {
 	if sync.atomic_load(&s.shutting_down) {

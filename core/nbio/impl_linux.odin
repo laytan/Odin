@@ -235,7 +235,7 @@ __tick :: proc(l: ^Event_Loop, timeout: time.Duration) -> General_Error {
 	}
 
 	submit_timeout := timeout
-	if queue.len(l.completed) > 0 {
+	if n > 0 || queue.len(l.completed) > 0 {
 		submit_timeout = 0
 	}
 

@@ -67,15 +67,15 @@ _arena_validate_size_align :: #force_inline proc(size, align: int) -> (resolved_
 
 arena_alloc :: proc(a: ^Arena, size, align: int, should_zero := true) -> (bs: []byte, err: mem.Allocator_Error) {
 	if size == 0 { return nil, nil }
-	align := _arena_validate_size_align(size, align) or_return
+	resolved_align := _arena_validate_size_align(size, align) or_return
 
 	arena := a.tail
-	if arena == nil { arena = _push_arena_block(a, size, align) or_return }
+	if arena == nil { arena = _push_arena_block(a, size, resolved_align) or_return }
 
-	bs, err = mem.arena_alloc_bytes_non_zeroed(arena, size, align)
+	bs, err = mem.arena_alloc_bytes_non_zeroed(arena, size, resolved_align)
 	if err == .Out_Of_Memory {
-		arena = _push_arena_block(a, size, align) or_return
-		bs, err = mem.arena_alloc_bytes_non_zeroed(arena, size, align)
+		arena = _push_arena_block(a, size, resolved_align) or_return
+		bs, err = mem.arena_alloc_bytes_non_zeroed(arena, size, resolved_align)
 	}
 
 	if err == nil {
@@ -94,21 +94,21 @@ arena_resize :: proc(a: ^Arena, old_memory: []byte, size, align: int, should_zer
 	if size == 0 {
 		return nil, arena_free(a, raw_data(old_memory), len(old_memory))
 	}
-	align := _arena_validate_size_align(size, align) or_return
+	resolved_align := _arena_validate_size_align(size, align) or_return
 
 	// Fast path: grow or shrink the most recent allocation in place.
-	if bs, err = _arena_block_resize_in_place(a.tail, old_memory, size, align, should_zero); err == nil {
+	if bs, err = _arena_block_resize_in_place(a.tail, old_memory, size, resolved_align, should_zero); err == nil {
 		return
 	}
 
 	// Non-tail shrink or same-size resize when alignment is already satisfied: return prefix in place
 	// without allocating or clobbering arena.last (which points to a later allocation).
-	if size <= len(old_memory) && mem.is_aligned(raw_data(old_memory), align) {
+	if size <= len(old_memory) && mem.is_aligned(raw_data(old_memory), resolved_align) {
 		return old_memory[:size], nil
 	}
 
 	// Allocate a new region (reusing current block or pushing a new block) and copy the prefix.
-	bs, err = arena_alloc(a, size, align, should_zero = false)
+	bs, err = arena_alloc(a, size, resolved_align, should_zero = false)
 	if err != nil {
 		return
 	}

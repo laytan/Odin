@@ -200,6 +200,9 @@ __tick :: proc(l: ^Event_Loop, timeout: time.Duration) -> (err: General_Error) {
 	if pool.num_outstanding(&l.operation_pool) == 0 { return nil }
 
 	actual_timeout := compute_timeout(l, timeout, next_timeout)
+	if n > 0 || oob_n > 0 {
+		actual_timeout = 0
+	}
 
 	if actual_timeout > 0 {
 		sync.atomic_store_explicit(&l.state, .Sleeping, .Release)
@@ -213,16 +216,21 @@ __tick :: proc(l: ^Event_Loop, timeout: time.Duration) -> (err: General_Error) {
 			_exec(op)
 		}
 
+		oob_drained := false
 		for {
 			op := (^Operation)(mpsc_dequeue(&l.completed_oob))
 			if op == nil { break }
+			oob_drained = true
 			handle_completed(op)
 		}
 
 		// The drains can add timeouts, and `timeout_exec` only puts those in
 		// `l.timeouts` without posting anything
 		actual_timeout = compute_timeout(l, timeout, check_timeouts(l))
-		if queue.len(l.completed) > 0 {
+		if oob_drained {
+			actual_timeout = 0
+		}
+		if actual_timeout == 0 {
 			sync.atomic_store_explicit(&l.state, .Working, .Relaxed)
 		}
 	}

@@ -45,7 +45,7 @@ test_env_destroy :: proc(env: ^Test_Env) {
 		xar.freelist_destroy(&env.thread.connections)
 	}
 	http._server_thread_free_arenas_destroy(&env.thread)
-	http.td = env.prev_td
+	http.td = (^http.Server_Thread)(rawptr(env.prev_td))
 }
 
 test_conn_init :: proc(

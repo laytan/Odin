@@ -11,7 +11,7 @@ import "core:strings"
 	Made available under Odin's license.
 
 	List of contributors:
-		Laytan Laats:    Initial implementation, `encode_into_buffer`, `encode_uppoer_into_buffer`.
+		Laytan Laats:    Initial implementation, `encode_into_buffer`, `encode_upper_into_buffer`.
 		Jeroen van Rijn: `encode_upper`, `encode_upper_into_writer`, documentation.
 		mo:              `decode_into_buffer`.
 		bplu4t2f:        Error handling.
@@ -37,7 +37,7 @@ encode :: proc(src: []byte, allocator := context.allocator, loc := #caller_locat
 	}
 
 	res = make([]byte, len(src) * 2, allocator, loc) or_return
-	res = encode_into_buffer(dst, src, loc)
+	res = encode_into_buffer(res, src)
 	return
 }
 
@@ -54,7 +54,7 @@ Returns: The hex-encoded result and a bool indicating if `dst` was big enough
 */
 encode_into_buffer :: proc(dst, src: []byte) -> ([]byte, bool) #optional_ok {
 	if len(dst) < len(src)*2 {
-		return
+		return nil, false
 	}
 
 	j := 0
@@ -65,7 +65,7 @@ encode_into_buffer :: proc(dst, src: []byte) -> ([]byte, bool) #optional_ok {
 		j += 2
 	}
 
-	return dst[:j]
+	return dst[:j], true
 }
 
 /*
@@ -102,7 +102,7 @@ encode_upper :: proc(src: []byte, allocator := context.allocator, loc := #caller
 	}
 
 	res = make([]byte, len(src) * 2, allocator, loc) or_return
-	res = encode_upper_into(dst, src, loc)
+	res = encode_upper_into_buffer(res, src)
 	return
 }
 
@@ -119,7 +119,7 @@ Returns: The hex-encoded result and a bool indicating if `dst` was big enough
 */
 encode_upper_into_buffer :: proc(dst, src: []byte) -> ([]byte, bool) #optional_ok {
 	if len(dst) < len(src)*2 {
-		return
+		return nil, false
 	}
 
 	j := 0
@@ -130,7 +130,7 @@ encode_upper_into_buffer :: proc(dst, src: []byte) -> ([]byte, bool) #optional_o
 		j += 2
 	}
 
-	return dst[:j]
+	return dst[:j], true
 }
 
 /*

@@ -323,7 +323,7 @@ _scanner_pump_buffered :: proc(s: ^Scanner) -> (needs_recv: bool) {
 	context.temp_allocator = temp_allocator(c)
 	s.is_pumping = true
 	destroy_flag: _Destroy_Flag
-	_destroy_flag_push(c, &destroy_flag)
+	_destroy_flag_push(c, (^_Destroy_Flag)(rawptr(&destroy_flag)))
 	defer if !_destroy_flag_pop(c, &destroy_flag) {
 		s.is_pumping = false
 	}

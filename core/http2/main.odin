@@ -29,7 +29,7 @@ main :: proc() {
 
 	terminal.set_termination_handler(proc "contextless" (server: rawptr) -> bool {
 		return server_shutdown_async((^Server)(server))
-	}, &server)
+	}, rawptr(&server))
 
 	fmt.printfln("Serving on http://172.0.0.1:%v", port)
 	err := listen_and_serve(&server)

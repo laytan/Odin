@@ -432,9 +432,12 @@ worker-thread traffic cannot starve urgent wakeups (such as signal handlers). Re
 if all slots (including reserved ones) are currently occupied.
 */
 exec_urgent :: proc "contextless" (op: ^Operation, trigger_wake_up := true) -> (ok: bool) {
-	ok = mpsc_enqueue(&op.l.queue, op)
+	// Capture the loop pointer before the enqueue publishes `op`: the target loop can complete
+	// the operation and return it to the operation pool before `op.l` is re-read below.
+	l := op.l
+	ok = mpsc_enqueue(&l.queue, op)
 	if ok && trigger_wake_up {
-		_wake_up(op.l)
+		_wake_up(l)
 	}
 	return
 }
