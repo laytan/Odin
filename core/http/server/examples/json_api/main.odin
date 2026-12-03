@@ -124,15 +124,11 @@ create_note :: proc(ctx: ^http.Ctx) {
 		body:  string,
 	}
 
-	body, body_ok := http.body_parser_collect(ctx)
-	if !body_ok {
-		ctx.res.status = .Bad_Request
-		http.respond(ctx)
-		return
-	}
+	bps: http.Body_Parser_Stream
+	http.body_parser_stream_init(&bps, ctx)
 
 	input: Input
-	if json.unmarshal(body, &input, allocator = context.temp_allocator) != nil || input.title == "" {
+	if json.unmarshal_from_reader(http.body_parser_stream(&bps), &input, allocator = context.temp_allocator) != nil || input.title == "" {
 		ctx.res.status = .Bad_Request
 		http.respond_plain(ctx, "invalid json\n")
 		return

@@ -67,6 +67,8 @@ norm_error_current :: proc(e: json.Unmarshal_Error) -> (n: Norm_Error) {
 		n.kind, n.id, n.token = .Unsupported, v.id, norm_token_current(v.token)
 	case json.Unknown_Field_Error:
 		n.kind, n.id, n.token = .Unknown_Field, v.id, norm_token_current(v.token)
+	case json.IO_Error:
+		n.kind, n.code = .Error, int(v.err)
 	}
 	return
 }

@@ -1,5 +1,6 @@
 package encoding_json
 
+import "core:io"
 import "core:mem"
 import "core:unicode/utf8"
 import "core:unicode/utf16"
@@ -41,6 +42,94 @@ make_parser_from_string :: proc(data: string, spec := DEFAULT_SPECIFICATION, par
 	assert(p.allocator.procedure != nil)
 	advance_token(&p)
 	return p
+}
+
+@(private, require_results)
+make_parser_from_reader :: proc(
+	r: io.Stream,
+	buf: []byte,
+	buf_alloc: mem.Allocator,
+	stream_start: i64,
+	spec := DEFAULT_SPECIFICATION,
+	parse_integers := false,
+	allocator := context.allocator,
+) -> Parser {
+	p: Parser
+	p.tok = make_tokenizer_from_reader(r, buf, buf_alloc, stream_start, spec, parse_integers)
+	p.spec = spec
+	p.allocator = allocator
+	assert(p.allocator.procedure != nil)
+	advance_token(&p)
+	return p
+}
+
+@(private)
+Parser_Save :: struct {
+	parser:            Parser,
+	token_pos:         Pos,
+	prev_token_kind:   Token_Kind,
+	prev_insert_comma: bool,
+	depth:             int,
+	union_attempt:     Union_Attempt,
+	allocator:         mem.Allocator,
+	flags:             Unmarshal_Flags,
+}
+
+@(private)
+parser_save :: #force_inline proc(p: ^Parser) -> Parser_Save {
+	if p.tok.reader.procedure == nil {
+		return Parser_Save{parser = p^}
+	}
+	return Parser_Save{
+		token_pos         = p.curr_token.pos,
+		prev_token_kind   = p.prev_token.kind,
+		prev_insert_comma = p.tok.prev_insert_comma,
+		depth             = p.depth,
+		union_attempt     = p.union_attempt,
+		allocator         = p.allocator,
+		flags             = p.flags,
+	}
+}
+
+@(private)
+parser_restore :: proc(p: ^Parser, save: Parser_Save) {
+	if p.tok.reader.procedure == nil {
+		p^ = save.parser
+		return
+	}
+	t := &p.tok
+	p.depth         = save.depth
+	p.union_attempt = save.union_attempt
+	p.allocator     = save.allocator
+	p.flags         = save.flags
+
+	if t.stream_err != nil || t.oom {
+		return
+	}
+
+	abs_off := save.token_pos.offset
+	t.line              = save.token_pos.line
+	t.insert_comma      = save.prev_insert_comma
+	t.prev_insert_comma = save.prev_insert_comma
+
+	if abs_off >= t.stream_base && abs_off <= t.stream_base + len(t.data) {
+		local_off := abs_off - t.stream_base
+		t.curr_line_offset = local_off - (save.token_pos.column - 1)
+		t.offset           = local_off
+	} else {
+		_, serr := io.seek(t.reader, t.stream_start + i64(abs_off), .Start)
+		if serr != nil {
+			t.stream_err = serr
+			return
+		}
+		t.stream_base      = abs_off
+		t.data             = string(t.buf[:0])
+		t.offset           = 0
+		t.curr_line_offset = -(save.token_pos.column - 1)
+		t.stream_eof       = false
+	}
+	advance_token(p)
+	p.prev_token.kind = save.prev_token_kind
 }
 
 parse :: proc{
@@ -191,15 +280,41 @@ expect_closing_token :: proc(p: ^Parser, kind: Token_Kind) -> Error {
 // Whether the document ends here: after SJSON's inserted comma, the current token is `.EOF` with nothing but NULs after it.
 @(private, require_results)
 at_end :: proc(p: ^Parser) -> bool {
-	if p.spec == .MJSON && p.curr_token.kind == .Comma && p.curr_token.offset < len(p.tok.data) && p.tok.data[p.curr_token.offset] == '\n' {
+	local_off := p.curr_token.offset - p.tok.stream_base
+	if p.spec == .MJSON && p.curr_token.kind == .Comma && local_off >= 0 && local_off < len(p.tok.data) && p.tok.data[local_off] == '\n' {
 		advance_token(p)
+		local_off = p.curr_token.offset - p.tok.stream_base
 	}
 	if p.curr_token.kind != .EOF {
 		return false
 	}
-	for i in p.curr_token.offset..<len(p.tok.data) {
-		if p.tok.data[i] != 0 {
-			return false
+	if local_off >= 0 {
+		for i in local_off..<len(p.tok.data) {
+			if p.tok.data[i] != 0 {
+				return false
+			}
+		}
+	}
+	if p.tok.reader.procedure != nil && !p.tok.stream_eof && p.tok.stream_err == nil {
+		t := &p.tok
+		t.stream_base += len(t.data)
+		t.data   = string(t.buf[:0])
+		t.offset = 0
+		for {
+			n, rerr := io.read(t.reader, t.buf)
+			for b in t.buf[:n] {
+				if b != 0 {
+					return false
+				}
+			}
+			if rerr == .EOF || (n == 0 && rerr == nil) {
+				t.stream_eof = true
+				break
+			}
+			if rerr != nil {
+				t.stream_err = rerr
+				return false
+			}
 		}
 	}
 	return true
@@ -224,28 +339,30 @@ parse_value :: proc(p: ^Parser, loc := #caller_location) -> (value: Value, err: 
 		return
 
 	case .Integer:
-		advance_token(p)
 		i, ok := parse_integer(token.text)
 		if u, uok := parse_unsigned_integer(token.text); !ok && uok {
 			i = i128(u)
 		}
+		advance_token(p)
 		value = Integer(i)
 		return
 	case .Float:
-		advance_token(p)
 		f, _ := parse_float(token.text)
+		advance_token(p)
 		value = Float(f)
 		return
 
 	case .Ident:
 		if p.spec == .MJSON {
+			value, err = clone_string(token.text, p.allocator, loc)
 			advance_token(p)
-			return clone_string(token.text, p.allocator, loc)
+			return
 		}
 
 	case .String:
+		value, err = unquote_token(token, p.spec, p.tok.validated, p.allocator, loc)
 		advance_token(p)
-		return unquote_token(token, p.spec, p.tok.validated, p.allocator, loc)
+		return
 
 	case .Open_Brace:
 		return parse_object(p, loc)
@@ -255,19 +372,21 @@ parse_value :: proc(p: ^Parser, loc := #caller_location) -> (value: Value, err: 
 
 	case:
 		if p.spec != .JSON {
-			switch {
-			case allow_token(p, .Infinity):
+			#partial switch token.kind {
+			case .Infinity:
 				inf: u64 = 0x7ff0000000000000
 				if token.text[0] == '-' {
 					inf = 0xfff0000000000000
 				}
+				advance_token(p)
 				value = transmute(f64)inf
 				return
-			case allow_token(p, .NaN):
+			case .NaN:
 				nan: u64 = 0x7ff8000000000001
 				if token.text[0] == '-' {
 					nan = 0xfff8000000000001
 				}
+				advance_token(p)
 				value = transmute(f64)nan
 				return
 			}
@@ -406,31 +525,60 @@ clone_string :: proc(s: string, allocator: mem.Allocator, loc := #caller_locatio
 parse_object_key :: proc(p: ^Parser, key_allocator: mem.Allocator, loc := #caller_location) -> (key: string, err: Error) {
 	tok := p.curr_token
 	if p.spec != .JSON {
-		if allow_name_token(p) {
-			return clone_string(tok.text, key_allocator, loc)
+		#partial switch tok.kind {
+		case .Ident, .Null, .False, .True, .Infinity, .NaN:
+			if tok.text[0] != '-' && tok.text[0] != '+' {
+				key, err = clone_string(tok.text, key_allocator, loc)
+				advance_token(p)
+				return
+			}
 		}
 	}
-	if tok_err := expect_token(p, .String); tok_err != nil {
-		err = .Expected_String_For_Object_Key
-		return
+	if tok.kind != .String {
+		advance_token(p)
+		return "", .Expected_String_For_Object_Key
 	}
-	return unquote_token(tok, p.spec, p.tok.validated, key_allocator, loc)
+	key, err = unquote_token(tok, p.spec, p.tok.validated, key_allocator, loc)
+	advance_token(p)
+	return
 }
 
 @(private, require_results)
 parse_object_key_view :: proc(p: ^Parser, buf: []byte) -> (key: string, allocated: bool, err: Error) {
 	tok := p.curr_token
-	if p.spec != .JSON && allow_name_token(p) {
-		return tok.text, false, nil
+	is_stream := p.tok.reader.procedure != nil
+	if p.spec != .JSON {
+		#partial switch tok.kind {
+		case .Ident, .Null, .False, .True, .Infinity, .NaN:
+			if tok.text[0] != '-' && tok.text[0] != '+' {
+				if is_stream {
+					if len(tok.text) <= len(buf) {
+						copy(buf, tok.text)
+						key = string(buf[:len(tok.text)])
+					} else {
+						key, err = clone_string(tok.text, p.allocator)
+						allocated = err == nil
+					}
+				} else {
+					key = tok.text
+				}
+				advance_token(p)
+				return
+			}
+		}
 	}
-	if expect_token(p, .String) != nil {
+	if tok.kind != .String {
+		advance_token(p)
 		return "", false, .Expected_String_For_Object_Key
 	}
-	if view, ok := unquote_string_view(tok, p.spec, p.tok.validated, buf); ok {
-		return view, false, nil
+	if view, ok := unquote_string_view(tok, p.spec, p.tok.validated, buf, copy_plain = is_stream); ok {
+		key = view
+	} else {
+		key, err = unquote_token(tok, p.spec, p.tok.validated, p.allocator)
+		allocated = err == nil
 	}
-	key, err = unquote_token(tok, p.spec, p.tok.validated, p.allocator)
-	return key, err == nil, err
+	advance_token(p)
+	return
 }
 
 @(require_results)
@@ -547,7 +695,7 @@ unquote_token :: proc(token: Token, spec: Specification, valid: bool, allocator 
 }
 
 @(private, require_results)
-unquote_string_view :: proc(token: Token, spec: Specification, valid: bool, buf: []byte) -> (value: string, ok: bool) {
+unquote_string_view :: proc(token: Token, spec: Specification, valid: bool, buf: []byte, copy_plain := false) -> (value: string, ok: bool) {
 	s := token.text
 	if token.kind != .String || len(s) <= 2 || s[0] != s[len(s)-1] {
 		return "", true
@@ -557,7 +705,14 @@ unquote_string_view :: proc(token: Token, spec: Specification, valid: bool, buf:
 
 	i := unquote_plain_end(s, quote, valid)
 	if i == len(s) {
-		return s, true
+		if !copy_plain {
+			return s, true
+		}
+		if len(s) > len(buf) {
+			return "", false
+		}
+		copy(buf, s)
+		return string(buf[:len(s)]), true
 	}
 
 	if unquote_size(s, i, valid) > len(buf) {

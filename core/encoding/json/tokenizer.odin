@@ -1,6 +1,8 @@
 package encoding_json
 
 import "base:intrinsics"
+import "core:io"
+import "core:mem"
 import "core:unicode/utf8"
 
 Pos :: struct {
@@ -43,15 +45,26 @@ Token_Kind :: enum {
 }
 
 Tokenizer :: struct {
-	using pos:        Pos,
-	data:             string,
-	r:                rune, // current rune
-	w:                int,  // current rune width in bytes
-	curr_line_offset: int,
-	spec:             Specification,
-	parse_integers:   bool,
-	insert_comma:     bool,
-	validated:        bool,
+	using pos:         Pos,
+	data:              string,
+	r:                 rune, // current rune
+	w:                 int,  // current rune width in bytes
+	curr_line_offset:  int,
+	spec:              Specification,
+	parse_integers:    bool,
+	insert_comma:      bool,
+	validated:         bool,
+
+	reader:            io.Stream,
+	buf:               []byte,
+	buf_alloc:         mem.Allocator,
+	buf_owned:         bool,
+	stream_start:      i64,
+	stream_base:       int,
+	stream_eof:        bool,
+	stream_err:        io.Error,
+	oom:               bool,
+	prev_insert_comma: bool,
 }
 
 
@@ -64,6 +77,41 @@ make_tokenizer :: proc(data: string, spec := DEFAULT_SPECIFICATION, parse_intege
 		next_rune(&t)
 	}
 	return t
+}
+
+@(private, require_results)
+make_tokenizer_from_reader :: proc(
+	r: io.Stream,
+	buf: []byte,
+	buf_alloc: mem.Allocator,
+	stream_start: i64,
+	spec := DEFAULT_SPECIFICATION,
+	parse_integers := false,
+) -> Tokenizer {
+	t := Tokenizer{
+		pos          = {line = 1, column = 1},
+		spec         = spec,
+		parse_integers = parse_integers,
+		reader       = r,
+		buf          = buf,
+		buf_alloc    = buf_alloc,
+		stream_start = stream_start,
+	}
+	if stream_ensure(&t, 3) && len(t.data) >= 3 && t.data[:3] == "\xef\xbb\xbf" {
+		move_to(&t, 3)
+	} else {
+		move_to(&t, 0)
+	}
+	return t
+}
+
+@(private)
+tokenizer_destroy :: proc(t: ^Tokenizer) {
+	if t.buf_owned {
+		delete(t.buf, t.buf_alloc)
+		t.buf = nil
+		t.buf_owned = false
+	}
 }
 
 next_rune :: proc(t: ^Tokenizer) -> rune #no_bounds_check {
@@ -262,11 +310,234 @@ line_comment_end :: proc "contextless" (s: string, i: int) -> int #no_bounds_che
 
 @(require_results)
 get_token :: proc(t: ^Tokenizer) -> (token: Token, err: Error) #no_bounds_check {
+	if t.reader.procedure != nil {
+		return stream_get_token(t)
+	}
 	for {
 		comment: bool
 		token, err, comment = get_token_or_comment(t)
 		if !comment {
 			return
+		}
+	}
+}
+
+@(private="file")
+stream_refill :: proc(t: ^Tokenizer, keep_from: int, min_bytes := 0) -> bool {
+	keep := len(t.data) - keep_from
+	if keep_from > 0 {
+		if keep > 0 {
+			copy(t.buf, t.buf[keep_from:len(t.data)])
+		}
+		t.stream_base      += keep_from
+		t.curr_line_offset -= keep_from
+		t.offset           -= keep_from
+	}
+
+	need := max(keep + 1, min_bytes)
+	if need > len(t.buf) {
+		new_cap := max(8192, len(t.buf) * 2, need)
+		new_buf, alloc_err := make([]byte, new_cap, t.buf_alloc)
+		if alloc_err != nil {
+			t.oom = true
+			return false
+		}
+		if keep > 0 {
+			copy(new_buf, t.buf[:keep])
+		}
+		if t.buf_owned {
+			delete(t.buf, t.buf_alloc)
+		}
+		t.buf = new_buf
+		t.buf_owned = true
+	}
+
+	target := max(keep + 1, min_bytes)
+	for !t.stream_eof && t.stream_err == nil && keep < target && keep < len(t.buf) {
+		n, rerr := io.read(t.reader, t.buf[keep:])
+		if n > 0 {
+			keep += n
+		}
+		if rerr == .EOF || (n == 0 && rerr == nil) {
+			t.stream_eof = true
+		} else if rerr != nil {
+			t.stream_err = rerr
+		}
+	}
+
+	t.data = string(t.buf[:keep])
+	return keep > 0 && t.stream_err == nil
+}
+
+@(private="file")
+stream_ensure :: proc(t: ^Tokenizer, need: int) -> bool {
+	if len(t.data) - t.offset >= need {
+		return true
+	}
+	if t.stream_eof || t.stream_err != nil || t.oom {
+		return t.offset < len(t.data)
+	}
+	if !stream_refill(t, t.offset, need) {
+		return false
+	}
+	return t.offset < len(t.data)
+}
+
+@(private="file")
+stream_skip_trivia :: proc(t: ^Tokenizer) -> (Pos, Error) {
+	for {
+		if !stream_ensure(t, 1) {
+			return {}, nil
+		}
+		switch t.data[t.offset] {
+		case ' ', '\t', '\r':
+			t.offset += 1
+		case '\v', '\f':
+			if t.spec == .JSON {
+				return {}, nil
+			}
+			t.offset += 1
+		case '\n':
+			if t.insert_comma {
+				return {}, nil
+			}
+			t.line += 1
+			t.curr_line_offset = t.offset + 1
+			t.offset += 1
+		case 0xc2, 0xe1, 0xe2, 0xe3, 0xef:
+			if t.spec == .JSON {
+				return {}, nil
+			}
+			_ = stream_ensure(t, 3)
+			if w := unicode_space_width(t.data, t.offset); w > 0 {
+				t.offset += w
+				continue
+			}
+			return {}, nil
+		case '/':
+			if t.spec == .JSON {
+				return {}, nil
+			}
+			_ = stream_ensure(t, 2)
+			if t.offset + 1 >= len(t.data) {
+				return {}, nil
+			}
+			switch t.data[t.offset + 1] {
+			case '/':
+				t.offset += 2
+				for {
+					if !stream_ensure(t, 1) {
+						return {}, nil
+					}
+					c := t.data[t.offset]
+					if c == '\n' || c == '\r' {
+						break
+					}
+					if c == 0xe2 {
+						_ = stream_ensure(t, 3)
+						if t.offset + 2 < len(t.data) && t.data[t.offset+1] == 0x80 && (t.data[t.offset+2] == 0xa8 || t.data[t.offset+2] == 0xa9) {
+							break
+						}
+					}
+					t.offset += 1
+				}
+			case '*':
+				abs_start := t.stream_base + t.offset
+				start_line := t.line
+				start_col := t.offset - t.curr_line_offset + 1
+				t.offset += 2
+				for {
+					if !stream_ensure(t, 1) {
+						return Pos{abs_start, start_line, start_col}, .EOF
+					}
+					c := t.data[t.offset]
+					if c == '\n' {
+						t.line += 1
+						t.curr_line_offset = t.offset + 1
+					} else if c == '*' {
+						_ = stream_ensure(t, 2)
+						if t.offset + 1 < len(t.data) && t.data[t.offset+1] == '/' {
+							t.offset += 2
+							break
+						}
+					}
+					t.offset += 1
+				}
+			case:
+				return {}, nil
+			}
+		case:
+			return {}, nil
+		}
+	}
+}
+
+@(private="file")
+stream_token_complete :: proc(t: ^Tokenizer, token: Token, err: Error) -> bool {
+	if t.stream_eof || t.stream_err != nil || t.oom {
+		return true
+	}
+	if token.kind == .EOF || err == .String_Not_Terminated {
+		return true
+	}
+	if err == nil {
+		if t.offset < len(t.data) {
+			return true
+		}
+		#partial switch token.kind {
+		case .Open_Brace, .Close_Brace, .Open_Bracket, .Close_Bracket, .Colon, .Comma, .String:
+			return true
+		}
+		return false
+	}
+	return t.offset + 4 <= len(t.data)
+}
+
+@(private="file")
+stream_get_token :: proc(t: ^Tokenizer) -> (token: Token, err: Error) {
+	if t.stream_err != nil {
+		return Token{pos = {t.stream_base + t.offset, t.line, t.offset - t.curr_line_offset + 1}, kind = .Invalid}, .Illegal_Character
+	}
+	if t.oom {
+		return Token{pos = {t.stream_base + t.offset, t.line, t.offset - t.curr_line_offset + 1}, kind = .Invalid}, .Out_Of_Memory
+	}
+
+	if trivia_pos, trivia_err := stream_skip_trivia(t); trivia_err != nil {
+		t.prev_insert_comma = t.insert_comma
+		move_to(t, t.offset)
+		return Token{pos = trivia_pos, kind = .Invalid}, trivia_err
+	}
+
+	token_start := t.offset
+	saved_line := t.line
+	saved_curr_line_offset := t.curr_line_offset
+	saved_insert_comma := t.insert_comma
+	t.prev_insert_comma = saved_insert_comma
+
+	for {
+		move_to(t, token_start)
+		comment: bool
+		token, err, comment = get_token_or_comment(t)
+		if !comment && stream_token_complete(t, token, err) {
+			if t.oom {
+				return Token{pos = {t.stream_base + token_start, saved_line, token_start - saved_curr_line_offset + 1}, kind = .Invalid}, .Out_Of_Memory
+			}
+			token.pos.offset += t.stream_base
+			return
+		}
+
+		// Refill from token_start so token_start becomes 0 in t.buf.
+		t.line = saved_line
+		t.curr_line_offset = saved_curr_line_offset
+		t.insert_comma = saved_insert_comma
+		saved_curr_line_offset -= token_start
+		_ = stream_refill(t, token_start, len(t.data) - token_start + 1)
+		token_start = 0
+		if t.oom {
+			return Token{pos = {t.stream_base, saved_line, 1 - saved_curr_line_offset}, kind = .Invalid}, .Out_Of_Memory
+		}
+		if t.stream_err != nil {
+			return Token{pos = {t.stream_base, saved_line, 1 - saved_curr_line_offset}, kind = .Invalid}, .Illegal_Character
 		}
 	}
 }
@@ -780,7 +1051,7 @@ scan_string :: proc(t: ^Tokenizer, start: int) -> (end: int, err: Error, lines: 
 		if !is_valid_string_literal(data[start:i], t.spec) {
 			err = .Invalid_String
 		}
-	} else if invalid {
+	} else if invalid || (err == nil && !closed) {
 		err = .Invalid_String
 	}
 	return i, err, lines, line_start

@@ -2,6 +2,7 @@ package test_core_http_server
 
 import "base:sanitizer"
 
+import "core:encoding/json"
 import "core:fmt"
 import "core:io"
 import "core:mem"
@@ -468,6 +469,116 @@ test_body_parser_stream_and_iterator :: proc(t: ^testing.T) {
 	empty_oob_n, empty_oob_err := io.read_at(empty_stream, empty_buf[:], 1)
 	testing.expect_value(t, empty_oob_err, io.Error.Invalid_Offset)
 	testing.expect_value(t, empty_oob_n, 0)
+}
+
+@(test)
+test_body_parser_stream_json_unmarshal :: proc(t: ^testing.T) {
+	env: Test_Env
+	test_env_init(&env)
+	defer test_env_destroy(&env)
+
+	// 1. Multi-chunk scalar JSON body unmarshals via body_parser_stream with zero heap allocations.
+	{
+		Scalar_Payload :: struct {
+			id:    int,
+			ok:    bool,
+			score: f64,
+		}
+		Expect :: struct {
+			t:      ^testing.T,
+			alloc:  mem.Allocator,
+			called: bool,
+		}
+
+		track: mem.Tracking_Allocator
+		test_tracking_init(&track)
+		defer mem.tracking_allocator_destroy(&track)
+		alloc := mem.tracking_allocator(&track)
+
+		// Splits mid-key ("i" / "d"), mid-number (4 / 2), mid-bool (tr / ue), and mid-float (12. / 5).
+		c: http.Connection
+		test_conn_init(t, &c, &env, payload = "3\r\n{\"i\r\n4\r\nd\":4\r\n7\r\n2,\"ok\":\r\n6\r\ntrue,\"\r\n9\r\nscore\":12\r\n3\r\n.5}\r\n0\r\n\r\n", init_budgets = false)
+		defer test_conn_destroy(&c)
+		http.budget_init(&c.req.budget, nil)
+		test_req_set_headers(t, &c, {{"Host", "localhost"}, {"Transfer-Encoding", "chunked"}})
+
+		exp := http.context_add(&c.ctx, Expect{t = t, alloc = alloc})
+		next := proc(ctx: ^http.Ctx) {
+			exp := http.context_get(ctx, Expect)
+			exp.called = true
+
+			bps: http.Body_Parser_Stream
+			http.body_parser_stream_init(&bps, ctx)
+
+			v: Scalar_Payload
+			err := json.unmarshal_from_reader(http.body_parser_stream(&bps), &v, allocator = exp.alloc)
+			testing.expect_value(exp.t, err, nil)
+			testing.expect_value(exp.t, v.id, 42)
+			testing.expect_value(exp.t, v.ok, true)
+			testing.expect_value(exp.t, v.score, 12.5)
+		}
+
+		http.handle({http.body_parser, next}, &c.ctx)
+		testing.expect(t, exp.called)
+		testing.expect_value(t, track.total_memory_allocated, 0)
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+	}
+
+	// 2. Multi-chunk JSON body with strings and slices unmarshals cleanly without leaks.
+	{
+		Dynamic_Payload :: struct {
+			name: string,
+			tags: []string,
+		}
+		Expect :: struct {
+			t:      ^testing.T,
+			alloc:  mem.Allocator,
+			called: bool,
+		}
+
+		track: mem.Tracking_Allocator
+		test_tracking_init(&track)
+		defer mem.tracking_allocator_destroy(&track)
+		alloc := mem.tracking_allocator(&track)
+
+		c: http.Connection
+		test_conn_init(t, &c, &env, payload = "a\r\n{\"name\":\"h\r\nc\r\ni\\nthere\",\"t\r\nf\r\nags\":[\"a\",\"b\"]}\r\n0\r\n\r\n", init_budgets = false)
+		defer test_conn_destroy(&c)
+		http.budget_init(&c.req.budget, nil)
+		test_req_set_headers(t, &c, {{"Host", "localhost"}, {"Transfer-Encoding", "chunked"}})
+
+		exp := http.context_add(&c.ctx, Expect{t = t, alloc = alloc})
+		next := proc(ctx: ^http.Ctx) {
+			exp := http.context_get(ctx, Expect)
+			exp.called = true
+
+			bps: http.Body_Parser_Stream
+			http.body_parser_stream_init(&bps, ctx)
+
+			v: Dynamic_Payload
+			defer {
+				delete(v.name, exp.alloc)
+				for s in v.tags {
+					delete(s, exp.alloc)
+				}
+				delete(v.tags, exp.alloc)
+			}
+			err := json.unmarshal_from_reader(http.body_parser_stream(&bps), &v, allocator = exp.alloc)
+			testing.expect_value(exp.t, err, nil)
+			testing.expect_value(exp.t, v.name, "hi\nthere")
+			testing.expect_value(exp.t, len(v.tags), 2)
+			if len(v.tags) == 2 {
+				testing.expect_value(exp.t, v.tags[0], "a")
+				testing.expect_value(exp.t, v.tags[1], "b")
+			}
+		}
+
+		http.handle({http.body_parser, next}, &c.ctx)
+		testing.expect(t, exp.called)
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+	}
 }
 
 @(test)

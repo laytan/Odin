@@ -1,5 +1,6 @@
 package encoding_json
 
+import "core:io"
 import "core:mem"
 import "core:math"
 import "core:reflect"
@@ -32,11 +33,17 @@ Unknown_Field_Error :: struct {
 	field: string,
 }
 
+// An I/O error encountered while reading or seeking an `io.Stream`.
+IO_Error :: struct {
+	err: io.Error,
+}
+
 Unmarshal_Error :: union {
 	Error,
 	Unmarshal_Data_Error,
 	Unsupported_Type_Error,
 	Unknown_Field_Error,
+	IO_Error,
 }
 
 Unmarshal_Flag :: enum {
@@ -150,20 +157,47 @@ register_user_unmarshaler :: proc(id: typeid, unmarshaler: User_Unmarshaler) -> 
 	return .None
 }
 
-unmarshal_any :: proc(data: []byte, v: any, spec := DEFAULT_SPECIFICATION, allocator := context.allocator, flags := Unmarshal_Flags{}) -> Unmarshal_Error {
+@(private, require_results)
+_unmarshal_check_target :: proc(v: any) -> (data: any, err: Unmarshal_Error) {
 	v := v
-	flags := flags
 	if v == nil || v.id == nil {
-		return .Invalid_Parameter
+		return nil, .Invalid_Parameter
 	}
 	v = reflect.any_base(v)
 	ti := type_info_of(v.id)
 	if !reflect.is_pointer(ti) || ti.id == rawptr {
-		return .Non_Pointer_Parameter
+		return nil, .Non_Pointer_Parameter
 	}
 	if v.data == nil || (^rawptr)(v.data)^ == nil {
-		return .Invalid_Parameter
+		return nil, .Invalid_Parameter
 	}
+	return any{(^rawptr)(v.data)^, ti.variant.(^reflect.Type_Info_Pointer).elem.id}, nil
+}
+
+@(private)
+_unmarshal_root :: proc(p: ^Parser, data: any) -> Unmarshal_Error {
+	prev_alloc := context.allocator
+	context.allocator = p.allocator
+	defer context.allocator = prev_alloc
+
+	err: Unmarshal_Error
+	if p.spec == .MJSON && (p.curr_token.kind == .Ident || p.curr_token.kind == .String || p.curr_token.kind == .EOF) {
+		err = unmarshal_implicit_root(p, data)
+	} else {
+		err = unmarshal_value(p, data)
+	}
+	if err != nil {
+		return err
+	}
+	if !at_end(p) {
+		return .Unexpected_Token
+	}
+	return nil
+}
+
+unmarshal_any :: proc(data: []byte, v: any, spec := DEFAULT_SPECIFICATION, allocator := context.allocator, flags := Unmarshal_Flags{}) -> Unmarshal_Error {
+	target := _unmarshal_check_target(v) or_return
+	flags := flags
 	PARSE_INTEGERS :: true
 
 	// If we have custom unmarshalers, we skip validation in case the custom data is not quite up to spec.
@@ -186,23 +220,86 @@ unmarshal_any :: proc(data: []byte, v: any, spec := DEFAULT_SPECIFICATION, alloc
 	p.tok.validated = .Skip_Validation not_in flags
 	p.flags = flags
 
-	data := any{(^rawptr)(v.data)^, ti.variant.(^reflect.Type_Info_Pointer).elem.id}
+	return _unmarshal_root(&p, target)
+}
 
-	context.allocator = p.allocator
+/*
+Unmarshals JSON from a seekable `io.Stream` (`Read` + `Seek`) into `v` (a pointer to the target value).
+Uses a stack buffer and only allocates on `allocator` for the target data (or if a single token
+exceeds 4 KiB, freed before returning). Returns `.Invalid_Parameter` if `r` does not support
+`{.Read, .Seek}`, and `IO_Error` on stream read/seek failures.
+*/
+unmarshal_any_from_reader :: proc(
+	r:         io.Stream,
+	v:         any,
+	spec      := DEFAULT_SPECIFICATION,
+	allocator := context.allocator,
+	flags     := Unmarshal_Flags{},
+) -> Unmarshal_Error {
+	target := _unmarshal_check_target(v) or_return
+	if r.procedure == nil || !({.Read, .Seek} <= io.query(r)) {
+		return .Invalid_Parameter
+	}
+	start_off, seek_err := io.seek(r, 0, .Current)
+	if seek_err != nil {
+		return IO_Error{seek_err}
+	}
 
-	err: Unmarshal_Error
-	if p.spec == .MJSON && (p.curr_token.kind == .Ident || p.curr_token.kind == .String || p.curr_token.kind == .EOF) {
-		err = unmarshal_implicit_root(&p, data)
-	} else {
-		err = unmarshal_value(&p, data)
+	PARSE_INTEGERS :: true
+	buf: [4096]byte = ---
+	p := make_parser_from_reader(r, buf[:], allocator, start_off, spec, PARSE_INTEGERS, allocator)
+	defer tokenizer_destroy(&p.tok)
+
+	flags := flags
+	have_custom := _user_unmarshalers != nil && len(_user_unmarshalers) > 0
+	if have_custom {
+		flags += {.Skip_Validation}
+	} else if .Skip_Validation not_in flags {
+		save := parser_save(&p)
+		p.allocator = mem.nil_allocator()
+		valid := validate_document(&p)
+		if p.tok.stream_err != nil {
+			return IO_Error{p.tok.stream_err}
+		}
+		if p.tok.oom {
+			return Error.Out_Of_Memory
+		}
+		if !valid {
+			if p.depth > MAX_DEPTH {
+				return Error.Max_Depth_Exceeded
+			}
+			return Unmarshal_Data_Error.Invalid_Data
+		}
+		p.tok.validated = true
+		parser_restore(&p, save)
+		if p.tok.stream_err != nil {
+			return IO_Error{p.tok.stream_err}
+		}
 	}
-	if err != nil {
-		return err
+
+	p.tok.validated = .Skip_Validation not_in flags
+	p.flags = flags
+
+	err := _unmarshal_root(&p, target)
+	if p.tok.stream_err != nil {
+		#partial switch e in err {
+		case Unsupported_Type_Error: delete(e.field, allocator)
+		case Unknown_Field_Error:    delete(e.field, allocator)
+		}
+		return IO_Error{p.tok.stream_err}
 	}
-	if !at_end(&p) {
-		return .Unexpected_Token
+	if p.tok.oom {
+		#partial switch e in err {
+		case Unsupported_Type_Error: delete(e.field, allocator)
+		case Unknown_Field_Error:    delete(e.field, allocator)
+		}
+		return Error.Out_Of_Memory
 	}
-	return nil
+	#partial switch &e in err {
+	case Unsupported_Type_Error: e.token.text = ""
+	case Unknown_Field_Error:    e.token.text = ""
+	}
+	return err
 }
 
 
@@ -211,14 +308,20 @@ unmarshal_implicit_root :: proc(p: ^Parser, v: any) -> Unmarshal_Error {
 	if v.id != Value {
 		return unmarshal_object(p, v, .EOF)
 	}
-	before := p^
+	before := parser_save(p)
 	obj, err := parse_object_body(p, .EOF)
 	if err != nil {
 		return syntax_error(p, err)
 	}
 	(^Value)(v.data)^ = obj
-	if !p.tok.validated && !validate_document(&before) {
-		return .Invalid_String
+	if !p.tok.validated {
+		after := parser_save(p)
+		parser_restore(p, before)
+		valid := validate_document(p)
+		parser_restore(p, after)
+		if !valid {
+			return .Invalid_String
+		}
 	}
 	return nil
 }
@@ -229,6 +332,11 @@ unmarshal :: proc(data: []byte, ptr: ^$T, spec := DEFAULT_SPECIFICATION, allocat
 
 unmarshal_string :: proc(data: string, ptr: ^$T, spec := DEFAULT_SPECIFICATION, allocator := context.allocator, flags := Unmarshal_Flags{}) -> Unmarshal_Error {
 	return unmarshal_any(transmute([]byte)data, ptr, spec, allocator, flags)
+}
+
+/* Unmarshals JSON from a seekable `io.Stream` (`Read` + `Seek`) into `ptr`. */
+unmarshal_from_reader :: proc(r: io.Stream, ptr: ^$T, spec := DEFAULT_SPECIFICATION, allocator := context.allocator, flags := Unmarshal_Flags{}) -> Unmarshal_Error {
+	return unmarshal_any_from_reader(r, ptr, spec, allocator, flags)
 }
 
 
@@ -726,23 +834,23 @@ unmarshal_value :: proc(p: ^Parser, v: any, flags := Unmarshal_Flags{}) -> (err:
 unmarshal_union :: proc(p: ^Parser, v: any, u: ^reflect.Type_Info_Union) -> (err: Unmarshal_Error) {
 	UNSUPPORTED_TYPE := Unsupported_Type_Error{id = v.id, token = p.curr_token}
 	size := type_info_of(v.id).size
+	save := parser_save(p)
 
 	if p.union_attempt != .None {
 		for variant, i in u.variants {
 			mem.zero(v.data, size)
-			variant_p := p^
-			if err = unmarshal_value(&variant_p, any{v.data, variant.id}); err == nil {
-				p^ = variant_p
+			if err = unmarshal_value(p, any{v.data, variant.id}); err == nil {
 				unmarshal_union_tag(v, u, i)
 				return
 			}
-			if err == Error.Max_Depth_Exceeded || err == Error.Out_Of_Memory {
+			if err == Error.Max_Depth_Exceeded || err == Error.Out_Of_Memory || p.tok.stream_err != nil {
 				return
 			}
 			#partial switch e in err {
 			case Unsupported_Type_Error: delete(e.field, p.allocator)
 			case Unknown_Field_Error:    delete(e.field, p.allocator)
 			}
+			parser_restore(p, save)
 		}
 		mem.zero(v.data, size)
 		return UNSUPPORTED_TYPE
@@ -752,33 +860,35 @@ unmarshal_union :: proc(p: ^Parser, v: any, u: ^reflect.Type_Info_Union) -> (err
 	mem.dynamic_arena_init(&arena, p.allocator, p.allocator, 4096, 1024)
 	defer mem.dynamic_arena_destroy(&arena)
 
+	saved_ctx_alloc := context.allocator
+	defer context.allocator = saved_ctx_alloc
+
 	for attempt in ([]Union_Attempt{.Strict, .Lenient}) {
 		for variant, i in u.variants {
 			mem.zero(v.data, size)
 			direct := !unmarshal_may_allocate(variant.id)
 			if direct {
-				variant_p := p^
 				if attempt == .Strict {
-					variant_p.union_attempt = .Strict
+					p.union_attempt = .Strict
 				}
-				if err = unmarshal_value(&variant_p, any{v.data, variant.id}); err == nil {
-					p^ = variant_p
+				if err = unmarshal_value(p, any{v.data, variant.id}); err == nil {
 					p.union_attempt = .None
 					unmarshal_union_tag(v, u, i)
 					return
 				}
 			} else {
-				attempt_p := p^
-				attempt_p.union_attempt = attempt
-				if err = unmarshal_union_attempt(&attempt_p, variant, &arena); err == nil {
+				p.union_attempt = attempt
+				if err = unmarshal_union_attempt(p, variant, &arena); err == nil {
+					parser_restore(p, save)
+					context.allocator = saved_ctx_alloc
 					unmarshal_union_tag(v, u, i)
-					variant_p := p^
-					unmarshal_value(&variant_p, any{v.data, variant.id}) or_return
-					p^ = variant_p
+					unmarshal_value(p, any{v.data, variant.id}) or_return
 					return
 				}
+				context.allocator = saved_ctx_alloc
 			}
-			if err == Error.Max_Depth_Exceeded || err == Error.Out_Of_Memory {
+			if err == Error.Max_Depth_Exceeded || err == Error.Out_Of_Memory || p.tok.stream_err != nil {
+				p.allocator = save.allocator
 				return
 			}
 			if direct {
@@ -787,6 +897,7 @@ unmarshal_union :: proc(p: ^Parser, v: any, u: ^reflect.Type_Info_Union) -> (err
 				case Unknown_Field_Error:    delete(e.field, p.allocator)
 				}
 			}
+			parser_restore(p, save)
 		}
 	}
 	mem.zero(v.data, size)
@@ -849,14 +960,20 @@ unmarshal_may_allocate :: proc(id: typeid) -> bool {
 
 @(private)
 unmarshal_json_value :: proc(p: ^Parser, v: any) -> (err: Unmarshal_Error) {
-	before := p^
+	before := parser_save(p)
 	value, value_err := parse_value(p)
 	if value_err != nil {
 		return syntax_error(p, value_err)
 	}
 	(^Value)(v.data)^ = value
-	if !p.tok.validated && !validate_value(&before) {
-		return .Invalid_String
+	if !p.tok.validated {
+		after := parser_save(p)
+		parser_restore(p, before)
+		valid := validate_value(p)
+		parser_restore(p, after)
+		if !valid {
+			return .Invalid_String
+		}
 	}
 	return
 }
@@ -870,21 +987,19 @@ unmarshal_scalar :: proc(p: ^Parser, v: any, id: typeid, ti: ^reflect.Type_Info)
 			return token_err
 		}
 	}
+	defer advance_token(p)
 
 	#partial switch token.kind {
 	case .Null:
 		mem.zero(v.data, ti.size)
-		advance_token(p)
 		return
 	case .False, .True:
-		advance_token(p)
 		if assign_bool(v, token.kind == .True) {
 			return
 		}
 		return UNSUPPORTED_TYPE
 
 	case .Integer:
-		advance_token(p)
 		fits_only := .Disallow_Integer_Wrap in p.flags
 		i, iok := parse_integer(token.text)
 		switch {
@@ -916,7 +1031,6 @@ unmarshal_scalar :: proc(p: ^Parser, v: any, id: typeid, ti: ^reflect.Type_Info)
 		}
 		return UNSUPPORTED_TYPE
 	case .Float:
-		advance_token(p)
 		if assign_float_text(v, token.text) {
 			return
 		}
@@ -939,7 +1053,6 @@ unmarshal_scalar :: proc(p: ^Parser, v: any, id: typeid, ti: ^reflect.Type_Info)
 		return UNSUPPORTED_TYPE
 
 	case .Ident:
-		advance_token(p)
 		if p.spec == .MJSON {
 			if unmarshal_string_token(p, any{v.data, ti.id}, token, ti) or_return {
 				return nil
@@ -950,7 +1063,6 @@ unmarshal_scalar :: proc(p: ^Parser, v: any, id: typeid, ti: ^reflect.Type_Info)
 		return UNSUPPORTED_TYPE
 
 	case .String:
-		advance_token(p)
 		if unmarshal_string_token(p, any{v.data, ti.id}, token, ti) or_return {
 			return nil
 		}
@@ -960,7 +1072,6 @@ unmarshal_scalar :: proc(p: ^Parser, v: any, id: typeid, ti: ^reflect.Type_Info)
 		if p.spec != .JSON {
 			#partial switch token.kind {
 			case .Infinity:
-				advance_token(p)
 				f: f64 = 0h7ff0000000000000
 				if token.text[0] == '-' {
 					f = 0hfff0000000000000
@@ -970,7 +1081,6 @@ unmarshal_scalar :: proc(p: ^Parser, v: any, id: typeid, ti: ^reflect.Type_Info)
 				}
 				return UNSUPPORTED_TYPE
 			case .NaN:
-				advance_token(p)
 				f: f64 = 0h7ff8000000000001
 				if token.text[0] == '-' {
 					f = 0hfff8000000000001
@@ -983,7 +1093,6 @@ unmarshal_scalar :: proc(p: ^Parser, v: any, id: typeid, ti: ^reflect.Type_Info)
 		}
 	}
 
-	advance_token(p)
 	if !p.tok.validated {
 		return .EOF if token.kind == .EOF else .Unexpected_Token
 	}
@@ -992,9 +1101,9 @@ unmarshal_scalar :: proc(p: ^Parser, v: any, id: typeid, ti: ^reflect.Type_Info)
 
 
 @(private)
-unmarshal_expect_token :: proc(p: ^Parser, kind: Token_Kind) {
+unmarshal_expect_token :: proc(p: ^Parser, kind: Token_Kind, loc := #caller_location) {
 	err := expect_token(p, kind)
-	assert(err == nil, "unmarshal_expect_token")
+	assert(err == nil, "unmarshal_expect_token", loc=loc)
 }
 
 @(private)
@@ -1009,9 +1118,9 @@ syntax_error :: proc(p: ^Parser, err: Error) -> Error {
 }
 
 @(private)
-unmarshal_expect :: proc(p: ^Parser, kind: Token_Kind, error := Error.Unexpected_Token) -> Error {
+unmarshal_expect :: proc(p: ^Parser, kind: Token_Kind, error := Error.Unexpected_Token, loc := #caller_location) -> Error {
 	if p.tok.validated {
-		unmarshal_expect_token(p, kind)
+		unmarshal_expect_token(p, kind, loc=loc)
 		return nil
 	}
 	if p.curr_token.kind != kind {
@@ -1094,8 +1203,8 @@ unmarshal_object_key :: proc(p: ^Parser, key_buf: []byte) -> (key: string, alloc
 
 @(private)
 scan_duplicate_keys :: proc(p: ^Parser, ti: ^reflect.Type_Info, end_token: Token_Kind, last_wins: bool) -> (dup: []bool, err: Error) {
-	backup := p^
-	defer p^ = backup
+	backup := parser_save(p)
+	defer parser_restore(p, backup)
 
 	ids: [dynamic]int
 	ids.allocator = p.allocator
@@ -1668,8 +1777,8 @@ unmarshal_enumerated_array :: proc(p: ^Parser, v: any, t: ^reflect.Type_Info_Enu
 
 @(private)
 count_object_entries :: proc(p: ^Parser, end_token: Token_Kind) -> (count: uintptr) {
-	p_backup := p^
-	defer p^ = p_backup
+	p_backup := parser_save(p)
+	defer parser_restore(p, p_backup)
 
 	for p.curr_token.kind != end_token {
 		if !(p.spec != .JSON && allow_name_token(p)) && expect_token(p, .String) != nil {
@@ -1689,12 +1798,12 @@ count_object_entries :: proc(p: ^Parser, end_token: Token_Kind) -> (count: uintp
 
 @(private)
 unmarshal_count_array :: proc(p: ^Parser) -> (length: uintptr, err: Error) {
-	if p.tok.validated {
+	if p.tok.validated && p.tok.reader.procedure == nil {
 		return count_validated_array(p.tok.data, p.curr_token.offset, p.spec), nil
 	}
 
 	have_custom := _user_unmarshalers != nil && len(_user_unmarshalers) > 0
-	p_backup := p^
+	p_backup := parser_save(p)
 	unmarshal_expect_token(p, .Open_Bracket)
 	array_length_loop: for p.curr_token.kind != .Close_Bracket {
 		// NOTE(bill): Unvalidated input can be malformed. Without user unmarshalers the count stops at the first error.
@@ -1702,7 +1811,7 @@ unmarshal_count_array :: proc(p: ^Parser) -> (length: uintptr, err: Error) {
 		// and stops only at the end of input or past the nesting limit.
 		if skip_err := skip_value(p); skip_err != nil && (!have_custom || skip_err == .Max_Depth_Exceeded || p.curr_token.kind == .EOF) {
 			err = syntax_error(p, skip_err)
-			p^ = p_backup
+			parser_restore(p, p_backup)
 			return 0, err
 		}
 		length += 1
@@ -1713,10 +1822,10 @@ unmarshal_count_array :: proc(p: ^Parser) -> (length: uintptr, err: Error) {
 	}
 	if p.curr_token.kind != .Close_Bracket {
 		err = .EOF if p.curr_token.kind == .EOF else .Unexpected_Token
-		p^ = p_backup
+		parser_restore(p, p_backup)
 		return 0, err
 	}
-	p^ = p_backup
+	parser_restore(p, p_backup)
 	return
 }
 
