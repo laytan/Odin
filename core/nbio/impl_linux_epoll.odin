@@ -2,12 +2,10 @@
 #+private file
 package nbio
 
-import "core:container/avl"
 import "core:container/pool"
 import "core:container/queue"
 import "core:mem"
 import "core:net"
-import "core:slice"
 import "core:sys/linux"
 import "core:time"
 
@@ -19,23 +17,20 @@ Epoll_Event_Loop :: struct {
 	fds:            map[linux.Fd]Epoll_Fd_State,
 	dirty_fds:      [dynamic]linux.Fd,
 	completed:      queue.Queue(^Operation),
-	timeouts:       avl.Tree(^Operation),
 }
 
 @(private="package")
 Epoll_Operation :: struct {
-	next:    ^Operation,
-	prev:    ^Operation,
-	expires: time.Time,
-	flags:   Epoll_Op_Flags,
-	gen:     u32,
+	next:  ^Operation,
+	prev:  ^Operation,
+	flags: Epoll_Op_Flags,
+	gen:   u32,
 }
 
 Epoll_Op_Flag :: enum u32 {
 	In_Completed,
 	In_Readers,
 	In_Writers,
-	Has_Timeout,
 	Removed,
 }
 Epoll_Op_Flags :: bit_set[Epoll_Op_Flag; u32]
@@ -92,7 +87,6 @@ epoll_init :: proc(l: ^Event_Loop, alloc: mem.Allocator) -> (err: General_Error)
 	l.epoll.epfd                = epfd
 	l.epoll.fds.allocator       = alloc
 	l.epoll.dirty_fds.allocator = alloc
-	avl.init(&l.epoll.timeouts, epoll_timeouts_cmp, alloc)
 
 	return nil
 }
@@ -111,7 +105,6 @@ epoll_destroy :: proc(l: ^Event_Loop) {
 		}
 	}
 
-	avl.destroy(&l.epoll.timeouts, false)
 	queue.destroy(&l.epoll.completed)
 	delete(l.epoll.dirty_fds)
 	delete(l.epoll.fds)
@@ -125,7 +118,6 @@ epoll_tick :: proc(l: ^Event_Loop, timeout: time.Duration) -> General_Error {
 
 	completed_n := queue.len(l.epoll.completed)
 	if completed_n > 0 {
-		l.now = time.now()
 		for _ in 0 ..< completed_n {
 			op := queue.pop_front(&l.epoll.completed)
 			op._impl.epoll.flags -= {.In_Completed}
@@ -146,7 +138,6 @@ epoll_tick :: proc(l: ^Event_Loop, timeout: time.Duration) -> General_Error {
 		}
 	}
 
-	l.now = time.now()
 	expired_n := check_timeouts(l)
 	flush_dirty_fds(l)
 
@@ -158,13 +149,7 @@ epoll_tick :: proc(l: ^Event_Loop, timeout: time.Duration) -> General_Error {
 	if completed_n > 0 || expired_n > 0 || queue.len(l.epoll.completed) > 0 || mpsc_count(&l.queue) > 0 {
 		wait_timeout = 0
 	} else {
-		wait_timeout = timeout
-		if first := avl.first(&l.epoll.timeouts); first != nil {
-			next_dur := max(time.Duration(0), time.diff(l.now, first.value._impl.epoll.expires))
-			if wait_timeout < 0 || next_dur < wait_timeout {
-				wait_timeout = next_dur
-			}
-		}
+		wait_timeout = timers_next_timeout(l, timeout)
 	}
 
 	wait_end: time.Time
@@ -179,7 +164,9 @@ epoll_tick :: proc(l: ^Event_Loop, timeout: time.Duration) -> General_Error {
 		count, werr := epoll_wait_timeout(l, events_buf[:], wait_timeout)
 		if werr == .EINTR {
 			if mpsc_count(&l.queue) > 0 {
-				l.now = time.now()
+				if wait_timeout != 0 {
+					l.now = time.now()
+				}
 				break
 			}
 			if wait_timeout > 0 {
@@ -195,7 +182,9 @@ epoll_tick :: proc(l: ^Event_Loop, timeout: time.Duration) -> General_Error {
 			return General_Error(werr)
 		}
 
-		l.now = time.now()
+		if wait_timeout != 0 {
+			l.now = time.now()
+		}
 
 		for ev in events_buf[:count] {
 			if ev.data.fd == l.wake_fd {
@@ -245,7 +234,7 @@ epoll_exec :: proc(op: ^Operation) {
 	case .Open, .Stat, .Close:
 		// Executed in completed drain on the next tick so immediate remove() skips the syscall.
 		result = .Done
-	case .None, ._Link_Timeout, ._Remove, ._Splice:
+	case .None, ._Remove, ._Splice:
 		unreachable()
 	}
 
@@ -270,7 +259,7 @@ epoll_remove :: proc(target: ^Operation) {
 	}
 
 	target._impl.epoll.flags += {.Removed}
-	disarm_timeout(target.l, target)
+	was_armed := timers_remove(target.l, target)
 
 	if .In_Readers in target._impl.epoll.flags || .In_Writers in target._impl.epoll.flags {
 		unwatch_op(target.l, target)
@@ -279,28 +268,12 @@ epoll_remove :: proc(target: ^Operation) {
 		return
 	}
 
-	if target.type == .Timeout && .In_Completed not_in target._impl.epoll.flags {
+	if target.type == .Timeout && was_armed {
 		recycle(target)
 		return
 	}
 
 	// If .In_Completed or currently executing, cleanup and recycling happen when the consumer finishes.
-}
-
-epoll_timeouts_cmp :: #force_inline proc(a, b: ^Operation) -> slice.Ordering {
-	switch {
-	case a._impl.epoll.expires._nsec < b._impl.epoll.expires._nsec:
-		return .Less
-	case a._impl.epoll.expires._nsec > b._impl.epoll.expires._nsec:
-		return .Greater
-	case uintptr(a) < uintptr(b):
-		return .Less
-	case uintptr(a) > uintptr(b):
-		return .Greater
-	case:
-		assert(a == b)
-		return .Equal
-	}
 }
 
 epoll_wait_timeout :: proc(l: ^Event_Loop, events: []linux.EPoll_Event, timeout: time.Duration) -> (i32, linux.Errno) {
@@ -322,7 +295,7 @@ epoll_wait_timeout :: proc(l: ^Event_Loop, events: []linux.EPoll_Event, timeout:
 	if timeout == 0 {
 		timeout_ms = 0
 	} else if timeout > 0 {
-		ms := (i64(timeout) + i64(time.Millisecond) - 1) / i64(time.Millisecond)
+		ms := (i64(timeout) - 1) / i64(time.Millisecond) + 1
 		timeout_ms = i32(min(ms, i64(max(i32))))
 	}
 	return linux.epoll_wait(l.epoll.epfd, raw_data(events), i32(len(events)), timeout_ms)
@@ -489,7 +462,7 @@ fail_fd_ops :: proc(l: ^Event_Loop, head: ^Operation, errno: linux.Errno) {
 		op._impl.epoll.next = nil
 		op._impl.epoll.prev = nil
 		op._impl.epoll.flags -= {.In_Readers, .In_Writers}
-		disarm_timeout(l, op)
+		timers_remove(l, op)
 
 		set_op_errno(op, errno)
 		push_completed(l, op)
@@ -540,7 +513,7 @@ run_ready_list :: proc(l: ^Event_Loop, fd: linux.Fd, is_write: bool) {
 		}
 
 		if result == .Done || .Removed in op._impl.epoll.flags {
-			disarm_timeout(l, op)
+			timers_remove(l, op)
 			if .Removed in op._impl.epoll.flags {
 				cleanup_op_resources(op)
 				recycle(op)
@@ -551,46 +524,15 @@ run_ready_list :: proc(l: ^Event_Loop, fd: linux.Fd, is_write: bool) {
 	}
 }
 
-arm_timeout :: proc(l: ^Event_Loop, op: ^Operation, expires: time.Time) {
-	if expires == {} || .Has_Timeout in op._impl.epoll.flags {
-		return
-	}
-	op._impl.epoll.expires = expires
-	op._impl.epoll.flags += {.Has_Timeout}
-	_, inserted, err := avl.find_or_insert(&l.epoll.timeouts, op)
-	ensure(err == nil, "timeout tree allocation failure")
-	assert(inserted)
-}
-
-disarm_timeout :: proc(l: ^Event_Loop, op: ^Operation) {
-	if .Has_Timeout in op._impl.epoll.flags {
-		avl.remove_value(&l.epoll.timeouts, op)
-		op._impl.epoll.flags -= {.Has_Timeout}
-	}
-}
-
 check_timeouts :: proc(l: ^Event_Loop) -> (expired: int) {
-	for {
-		first := avl.first(&l.epoll.timeouts)
-		if first == nil {
-			break
-		}
-		op := first.value
-		if time.diff(l.now, op._impl.epoll.expires) > 0 {
-			break
-		}
-
-		avl.remove_node(&l.epoll.timeouts, first)
-		op._impl.epoll.flags -= {.Has_Timeout}
+	for op in timers_pop_expired(l) {
 		expired += 1
-
 		if op.type != .Timeout {
 			if .In_Readers in op._impl.epoll.flags || .In_Writers in op._impl.epoll.flags {
 				unwatch_op(l, op)
 			}
 			set_op_timeout(op)
 		}
-
 		finish_op(op)
 	}
 	return
@@ -714,7 +656,7 @@ accept_exec :: proc(op: ^Operation) -> Op_Result {
 		}
 		if err == .EAGAIN {
 			watch_fd(op.l, linux.Fd(op.accept.socket), false, op)
-			arm_timeout(op.l, op, op.accept.expires)
+			timers_add(op.l, op, op.accept.expires)
 			return .Pending
 		}
 		if err != nil {
@@ -762,7 +704,7 @@ dial_exec :: proc(op: ^Operation) -> Op_Result {
 	err := linux.connect(linux.Fd(op.dial.socket), &sockaddr)
 	if err == .EINPROGRESS || err == .EINTR {
 		watch_fd(op.l, linux.Fd(op.dial.socket), true, op)
-		arm_timeout(op.l, op, op.dial.expires)
+		timers_add(op.l, op, op.dial.expires)
 		return .Pending
 	}
 	if err != nil {
@@ -814,7 +756,7 @@ send_exec :: proc(op: ^Operation) -> Op_Result {
 		}
 		if err == .EAGAIN {
 			watch_fd(op.l, fd, true, op)
-			arm_timeout(op.l, op, op.send.expires)
+			timers_add(op.l, op, op.send.expires)
 			return .Pending
 		}
 		if err != nil {
@@ -877,7 +819,7 @@ recv_exec :: proc(op: ^Operation) -> Op_Result {
 		}
 		if err == .EAGAIN {
 			watch_fd(op.l, fd, false, op)
-			arm_timeout(op.l, op, op.recv.expires)
+			timers_add(op.l, op, op.recv.expires)
 			return .Pending
 		}
 		if err != nil {
@@ -939,7 +881,7 @@ sendfile_exec :: proc(op: ^Operation, allow_progress_cb: bool) -> Op_Result {
 		}
 		if err == .EAGAIN {
 			watch_fd(op.l, linux.Fd(op.sendfile.socket), true, op)
-			arm_timeout(op.l, op, op.sendfile.expires)
+			timers_add(op.l, op, op.sendfile.expires)
 			return .Pending
 		}
 		if err != nil {
@@ -988,7 +930,7 @@ read_exec :: proc(op: ^Operation) -> Op_Result {
 		}
 		if err == .EAGAIN {
 			watch_fd(op.l, op.read.handle, false, op)
-			arm_timeout(op.l, op, op.read.expires)
+			timers_add(op.l, op, op.read.expires)
 			return .Pending
 		}
 		if err != nil {
@@ -1035,7 +977,7 @@ write_exec :: proc(op: ^Operation) -> Op_Result {
 		}
 		if err == .EAGAIN {
 			watch_fd(op.l, op.write.handle, true, op)
-			arm_timeout(op.l, op, op.write.expires)
+			timers_add(op.l, op, op.write.expires)
 			return .Pending
 		}
 		if err != nil {
@@ -1057,7 +999,7 @@ poll_exec :: proc(op: ^Operation) -> Op_Result {
 
 	fd := linux.Fd(net.any_socket_to_socket(op.poll.socket))
 	watch_fd(op.l, fd, op.poll.event == .Send, op)
-	arm_timeout(op.l, op, op.poll.expires)
+	timers_add(op.l, op, op.poll.expires)
 	return .Pending
 }
 
@@ -1069,7 +1011,7 @@ timeout_exec :: proc(op: ^Operation) -> Op_Result {
 		return .Done
 	}
 
-	arm_timeout(op.l, op, time.time_add(op.l.now, op.timeout.duration))
+	timers_add(op.l, op, time.time_add(op.l.now, op.timeout.duration))
 	return .Pending
 }
 

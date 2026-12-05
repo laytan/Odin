@@ -87,19 +87,12 @@ when size_of(int) == 8 {
 	}
 }
 
-_Timeout :: struct {
-	expires: linux.Time_Spec,
-}
+_Timeout :: struct {}
 
 _Poll :: struct {}
 
 _Remove :: struct {
 	target: ^Operation,
-}
-
-_Link_Timeout :: struct {
-	target:  ^Operation,
-	expires: linux.Time_Spec,
 }
 
 _Send_File :: struct {

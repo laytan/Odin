@@ -48,6 +48,9 @@ _acquire_thread_event_loop :: proc() -> General_Error {
 		}
 		defer if l.err != nil { pool.destroy(&l.operation_pool) }
 
+		timers_init(&l.timers, l.allocator)
+		defer if l.err != nil { timers_destroy(&l.timers) }
+
 		l.err = _init(l, allocator)
 		l.now = time.now()
 	}
@@ -71,6 +74,7 @@ _release_thread_event_loop :: proc() {
 		l.refs -= 1
 		if l.refs == 0 {
 			_destroy(l)
+			timers_destroy(&l.timers)
 			mpsc_destroy(&l.queue, l.allocator)
 			pool.destroy(&l.operation_pool)
 			l^ = {}
@@ -89,6 +93,8 @@ _current_thread_event_loop :: #force_inline proc(loc := #caller_location) -> (^E
 }
 
 _tick :: proc(l: ^Event_Loop, timeout: time.Duration) -> (err: General_Error) {
+	l.now = time.now()
+
 	// Receive operations queued from other threads first.
 	for {
 		op := (^Operation)(mpsc_dequeue(&l.queue))

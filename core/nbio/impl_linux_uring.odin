@@ -25,9 +25,9 @@ Uring_Event_Loop :: struct {
 
 @(private="package")
 Uring_Operation :: struct {
-	removal: ^Operation,
-	sqe:     ^linux.IO_Uring_SQE,
-	expires: linux.Time_Spec,
+	removal:   ^Operation,
+	sqe:       ^linux.IO_Uring_SQE,
+	timed_out: bool,
 }
 
 // The size of the IO Uring queues.
@@ -59,10 +59,10 @@ uring_init :: proc(l: ^Event_Loop, alloc: mem.Allocator) -> (err: General_Error)
 	}
 	defer if err != nil { uring.destroy(&l.uring.ring) }
 
-	// On the bare tier (Linux 5.15-5.19), verify EXT_ARG (5.11+) and IORING_TIMEOUT_REALTIME (5.15+)
-	// so older kernels (< 5.15) fail cleanly to epoll instead of failing at runtime.
+	// On the bare tier (Linux 5.11-5.19), verify EXT_ARG so relative submit timeouts work
+	// and older kernels (< 5.11) fail cleanly to epoll.
 	if used_bare_tier {
-		if .EXT_ARG not_in l.uring.ring.features || !probe_realtime_timeout(&l.uring.ring) {
+		if .EXT_ARG not_in l.uring.ring.features {
 			err = .Unsupported
 			return
 		}
@@ -83,37 +83,6 @@ uring_init :: proc(l: ^Event_Loop, alloc: mem.Allocator) -> (err: General_Error)
 	set_up_wake_up(l) or_return
 
 	return
-
-	probe_realtime_timeout :: proc(ring: ^uring.Ring) -> bool {
-		ts: linux.Time_Spec
-		if _, ok := uring.timeout(ring, 1, &ts, 0, {.ABS, .REALTIME}); !ok {
-			return false
-		}
-		for {
-			_, serr := uring.submit(ring, 1)
-			if serr == .EINTR {
-				continue
-			}
-			if serr != nil {
-				return false
-			}
-			break
-		}
-		cqes: [1]linux.IO_Uring_CQE = ---
-		for {
-			n, cerr := uring.copy_cqes(ring, cqes[:], 1)
-			if cerr == .EINTR {
-				continue
-			}
-			if cerr != nil || n == 0 {
-				return false
-			}
-			if cqes[0].res < 0 && linux.Errno(-cqes[0].res) != .ETIME {
-				return false
-			}
-			return true
-		}
-	}
 
 	set_up_wake_up :: proc(l: ^Event_Loop) -> General_Error {
 		wakefd, wakefd_err := linux.eventfd(0, {.SEMAPHORE, .CLOEXEC, .NONBLOCK})
@@ -173,7 +142,6 @@ uring_tick :: proc(l: ^Event_Loop, timeout: time.Duration) -> General_Error {
 	// adding it to the Uring.
 	n := queue.len(l.uring.completed)
 	if n > 0 {
-		l.now = time.now()
 		for _ in 0 ..< n {
 			completed := queue.pop_front(&l.uring.completed)
 			if completed._impl.uring.removal == nil {
@@ -185,24 +153,70 @@ uring_tick :: proc(l: ^Event_Loop, timeout: time.Duration) -> General_Error {
 				pool.put(&l.operation_pool, completed)
 			}
 		}
-
-		if pool.num_outstanding(&l.operation_pool) == 0 { return nil }
 	}
 
-	submit_timeout := timeout
-	if n > 0 || queue.len(l.uring.completed) > 0 {
+	expired_n, _, sq_full := _check_timeouts(l)
+
+	if pool.num_outstanding(&l.operation_pool) == 0 && mpsc_count(&l.queue) == 0 {
+		return nil
+	}
+
+	submit_timeout: time.Duration
+	if n > 0 || expired_n > 0 || sq_full || queue.len(l.uring.completed) > 0 || queue.len(l.uring.unqueued) > 0 || mpsc_count(&l.queue) > 0 {
 		submit_timeout = 0
+	} else {
+		submit_timeout = timers_next_timeout(l, timeout)
 	}
 
 	err := _flush_submissions(l, submit_timeout)
 	if err != nil { return General_Error(err) }
 
-	l.now = time.now()
+	if submit_timeout != 0 {
+		l.now = time.now()
+	}
 
 	err = _flush_completions(l, false)
 	if err != nil { return General_Error(err) }
 
+	if _, cancelled, post_sq_full := _check_timeouts(l); cancelled > 0 || post_sq_full {
+		err = _flush_submissions(l, 0)
+		if err != nil { return General_Error(err) }
+		err = _flush_completions(l, false)
+		if err != nil { return General_Error(err) }
+	}
+
 	return nil
+
+	_check_timeouts :: proc(l: ^Event_Loop) -> (expired: int, cancelled: int, sq_full: bool) {
+		for op in timers_pop_expired(l) {
+			expired += 1
+			if op.type == .Timeout {
+				assert(op._impl.uring.removal == nil)
+				op.cb(op)
+				if !op.detached {
+					pool.put(&l.operation_pool, op)
+				}
+				continue
+			}
+
+			op._impl.uring.timed_out = true
+			if op._impl.uring.sqe == nil {
+				// Still in l.uring.unqueued; _flush_unqueued will fail it as timed out.
+				continue
+			}
+
+			p := uintptr(op)
+			assert(p & TIMEOUT_CANCEL_MASK == 0)
+			if _, ok := uring.async_cancel(&l.uring.ring, u64(p), u64(p | TIMEOUT_CANCEL_MASK)); !ok {
+				// SQ ring is full; re-arm at l.now so the next tick cancels after flushing SQ.
+				timers_add(l, op, l.now)
+				sq_full = true
+				break
+			}
+			cancelled += 1
+		}
+		return
+	}
 
 	_flush_completions :: proc(l: ^Event_Loop, wait: bool) -> linux.Errno {
 		wait := wait
@@ -223,9 +237,9 @@ uring_tick :: proc(l: ^Event_Loop, timeout: time.Duration) -> General_Error {
 
 			for cqe in cqes[:completed] {
 				assert(cqe.user_data != 0)
-				op, is_timeout := unpack_operation(cqe.user_data)
-				if is_timeout {
-					link_timeout_callback(op, cqe.res)
+				op, is_timeout_cancel := unpack_operation(cqe.user_data)
+				if is_timeout_cancel {
+					timeout_cancel_callback(cqe.res)
 				} else {
 					handle_completed(op, cqe.res)
 				}
@@ -241,20 +255,36 @@ uring_tick :: proc(l: ^Event_Loop, timeout: time.Duration) -> General_Error {
 	}
 
 	_flush_submissions :: proc(l: ^Event_Loop, timeout: time.Duration) -> linux.Errno {
+		timeout := timeout
+		wait_end: time.Time
+		if timeout > 0 {
+			wait_end = time.time_add(l.now, timeout)
+		}
+
 		for {
 			ts: linux.Time_Spec
-			ts.time_nsec = uint(timeout)
-			_, err := uring.submit(&l.uring.ring, 0 if timeout == 0 else 1, nil if timeout <= 0 else &ts)
+			ts_ptr: ^linux.Time_Spec
+			if timeout > 0 {
+				ts = ns_to_time_spec(i64(timeout))
+				ts_ptr = &ts
+			}
+			_, err := uring.submit(&l.uring.ring, 0 if timeout == 0 else 1, ts_ptr)
 			#partial switch err {
 			case .NONE, .ETIME:
 			case .EINTR:
 				warn("uring interrupted")
+				if mpsc_count(&l.queue) > 0 {
+					timeout = 0
+				} else if timeout > 0 {
+					timeout = max(time.Duration(0), time.diff(time.now(), wait_end))
+				}
 				continue
 			case .ENOMEM:
 				// It's full, wait for at least one operation to complete and try again.
 				warn("could not flush submissions, ENOMEM, waiting for operations to complete before continuing")
 				ferr := _flush_completions(l, true)
 				if ferr != nil { return ferr }
+				l.now = time.now()
 				continue
 			case:
 				return err
@@ -273,6 +303,7 @@ uring_tick :: proc(l: ^Event_Loop, timeout: time.Duration) -> General_Error {
 
 			if unqueued._impl.uring.removal != nil {
 				debug(unqueued.type, "was removed and has not been on the ring yet")
+				assert(unqueued._timer_index == 0)
 				if unqueued._impl.uring.removal != (^Operation)(REMOVED) {
 					// Set the removal target to nil to indicate we've already done it.
 					unqueued._impl.uring.removal._remove.target = nil
@@ -280,6 +311,10 @@ uring_tick :: proc(l: ^Event_Loop, timeout: time.Duration) -> General_Error {
 				if !unqueued.detached {
 					pool.put(&l.operation_pool, unqueued)
 				}
+				continue
+			} else if unqueued._impl.uring.timed_out {
+				debug(unqueued.type, "timed out before reaching the ring")
+				handle_completed(unqueued, -i32(linux.Errno.ECANCELED))
 				continue
 			} else if unqueued.type == ._Remove {
 				if unqueued._remove.target == nil {
@@ -325,7 +360,6 @@ uring_exec :: proc(op: ^Operation) {
 		// And if that's the case, it would still be full for the real sendfile (splice B) and will be enqueued there.
 		// So it is safe to do nothing here.
 	case ._Remove:       unreachable()
-	case ._Link_Timeout: unreachable()
 	case .None:          unreachable()
 	}
 }
@@ -336,6 +370,15 @@ uring_remove :: proc(target: ^Operation) {
 	assert(target != nil)
 
 	if target._impl.uring.removal != nil {
+		return
+	}
+
+	was_armed := timers_remove(target.l, target)
+	if target.type == .Timeout {
+		target._impl.uring.removal = (^Operation)(REMOVED)
+		if was_armed && !target.detached {
+			pool.put(&target.l.operation_pool, target)
+		}
 		return
 	}
 
@@ -360,7 +403,7 @@ handle_completed :: proc(op: ^Operation, res: i32) {
 	case .Dial:
 		dial_callback(op, res)
 	case .Timeout:
-		timeout_callback(op, res)
+		unreachable()
 	case .Write:
 		if !write_callback(op, res) { return }
 	case .Read:
@@ -371,12 +414,14 @@ handle_completed :: proc(op: ^Operation, res: i32) {
 		poll_callback(op, res)
 	case .Send:
 		if !send_callback(op, res) { return }
+		timers_remove(op.l, op)
 		maybe_callback(op)
 		bufs_delete(&op.send._impl.bufs, op.send.bufs, op.l.allocator)
 		cleanup(op)
 		return
 	case .Recv:
 		if !recv_callback(op, res) { return }
+		timers_remove(op.l, op)
 		maybe_callback(op)
 		bufs_delete(&op.recv._impl.bufs, op.recv.bufs, op.l.allocator)
 		cleanup(op)
@@ -391,14 +436,13 @@ handle_completed :: proc(op: ^Operation, res: i32) {
 		if !splice_callback(op, res) { return }
 	case ._Remove:
 		if !remove_callback(op, res) { return }
-	case ._Link_Timeout:
-		unreachable()
 	case .None:
 		fallthrough
 	case:
 		panic("corrupted operation")
 	}
 
+	timers_remove(op.l, op)
 	maybe_callback(op)
 	cleanup(op)
 
@@ -423,7 +467,7 @@ handle_completed :: proc(op: ^Operation, res: i32) {
 }
 
 enqueue :: proc(op: ^Operation, sqe: ^linux.IO_Uring_SQE, ok: bool) {
-	assert(uintptr(op) & LINK_TIMEOUT_MASK == 0)
+	assert(uintptr(op) & TIMEOUT_CANCEL_MASK == 0)
 	debug("enqueue", op.type)
 	if !ok {
 		op._impl.uring.sqe = nil
@@ -436,48 +480,20 @@ enqueue :: proc(op: ^Operation, sqe: ^linux.IO_Uring_SQE, ok: bool) {
 	op._impl.uring.sqe = sqe
 }
 
-LINK_TIMEOUT_MASK :: 1
+TIMEOUT_CANCEL_MASK :: 1
 
-link_timeout :: proc(target: ^Operation, expires: time.Time) {
-	if expires == {} {
-		return
-	}
-
-	// If the last op was queued because kernel is full, return.
-	if target._impl.uring.sqe == nil {
-		assert(queue.len(target.l.uring.unqueued) > 0 && queue.back_ptr(&target.l.uring.unqueued)^ == target)
-		return
-	}
-
-	target._impl.uring.sqe.flags += {.IO_LINK}
-	target._impl.uring.expires = ns_to_time_spec(expires._nsec)
-
-	// Tag the pointer as a timeout.
-	p := uintptr(target)
-	assert(p & LINK_TIMEOUT_MASK == 0)
-	p |= LINK_TIMEOUT_MASK
-
-	_, ok := uring.link_timeout(
-		&target.l.uring.ring,
-		u64(p),
-		&target._impl.uring.expires,
-		{.ABS, .REALTIME},
-	)
-	// If the target wasn't queued, the link timeout should not need to be queued, because uring
-	// leaves one spot specifically for a link.
-	assert(ok)
-}
-
-link_timeout_callback :: proc(op: ^Operation, res: i32) {
+timeout_cancel_callback :: proc(res: i32) {
+	// Never dereference the cancelled target op here: it may have completed and been recycled
+	// before this cancel CQE arrived.
 	err := linux.Errno(-res)
-	if err != nil && err != .ETIME && err != .ECANCELED && err != .EALREADY && err != .ENOENT {
-		panic("unexpected nbio.link_timeout() error")
+	if err != nil && err != .ENOENT && err != .EALREADY && err != .ECANCELED {
+		panic("unexpected nbio timeout async_cancel() error")
 	}
 }
 
-unpack_operation :: #force_inline proc(user_data: u64) -> (op: ^Operation, timed_out: bool) {
+unpack_operation :: #force_inline proc(user_data: u64) -> (op: ^Operation, is_timeout_cancel: bool) {
 	p := uintptr(user_data)
-	return (^Operation)(p &~ LINK_TIMEOUT_MASK), bool(p & LINK_TIMEOUT_MASK)
+	return (^Operation)(p &~ TIMEOUT_CANCEL_MASK), bool(p & TIMEOUT_CANCEL_MASK)
 }
 
 @(require_results)
@@ -526,7 +542,7 @@ accept_exec :: proc(op: ^Operation) {
 		&op.accept._impl.sockaddr_len,
 		{.NONBLOCK},
 	))
-	link_timeout(op, op.accept.expires)
+	timers_add(op.l, op, op.accept.expires)
 }
 
 accept_callback :: proc(op: ^Operation, res: i32) {
@@ -575,7 +591,7 @@ dial_exec :: proc(op: ^Operation) {
 		linux.Fd(op.dial.socket),
 		&op.dial._impl.sockaddr,
 	))
-	link_timeout(op, op.dial.expires)
+	timers_add(op.l, op, op.dial.expires)
 }
 
 dial_callback :: proc(op: ^Operation, res: i32) {
@@ -600,28 +616,7 @@ timeout_exec :: proc(op: ^Operation) {
 		return
 	}
 
-	expires := time.time_add(op.l.now, op.timeout.duration)
-	op.timeout._impl.expires = ns_to_time_spec(expires._nsec)
-
-	enqueue(op, uring.timeout(
-		&op.l.uring.ring,
-		u64(uintptr(op)),
-		&op.timeout._impl.expires,
-		0,
-		{.ABS, .REALTIME},
-	))
-}
-
-timeout_callback :: proc(op: ^Operation, res: i32) {
-	if res < 0 {
-		errno := linux.Errno(-res)
-		#partial switch errno {
-		case .ETIME, .ECANCELED: // OK.
-		case:
-			debug("unexpected timeout error:", int(errno))
-			panic("unexpected timeout error")
-		}
-	}
+	timers_add(op.l, op, time.time_add(op.l.now, op.timeout.duration))
 }
 
 close_exec :: proc(op: ^Operation) {
@@ -694,7 +689,7 @@ recv_exec :: proc(op: ^Operation) {
 			{.NOSIGNAL},
 		))
 	}
-	link_timeout(op, op.recv.expires)
+	timers_add(op.l, op, op.recv.expires)
 }
 
 @(require_results)
@@ -739,6 +734,10 @@ recv_callback :: proc(op: ^Operation, res: i32) -> bool {
 			}
 
 			if op.recv.received < total {
+				if op._impl.uring.timed_out {
+					op.recv.err = TCP_Recv_Error.Timeout
+					return true
+				}
 				recv_exec(op)
 				return false
 			}
@@ -795,7 +794,7 @@ send_exec :: proc(op: ^Operation) {
 			{.NOSIGNAL},
 		))
 	}
-	link_timeout(op, op.send.expires)
+	timers_add(op.l, op, op.send.expires)
 }
 
 @(require_results)
@@ -833,6 +832,13 @@ send_callback :: proc(op: ^Operation, res: i32) -> bool {
 		}
 
 		if op.send.sent < total {
+			if op._impl.uring.timed_out {
+				switch _ in op.send.socket {
+				case TCP_Socket: op.send.err = TCP_Send_Error.Timeout
+				case UDP_Socket: op.send.err = UDP_Send_Error.Timeout
+				}
+				return true
+			}
 			assert(res > 0)
 			send_exec(op)
 			return false
@@ -856,7 +862,7 @@ write_exec :: proc(op: ^Operation) {
 		buf,
 		offset,
 	))
-	link_timeout(op, op.write.expires)
+	timers_add(op.l, op, op.write.expires)
 }
 
 @(require_results)
@@ -875,6 +881,10 @@ write_callback :: proc(op: ^Operation, res: i32) -> bool {
 	op.write.written += int(res)
 
 	if op.write.all && op.write.written < len(op.write.buf) {
+		if op._impl.uring.timed_out {
+			op.write.err = .Timeout
+			return true
+		}
 		write_exec(op)
 		return false
 	}
@@ -896,7 +906,7 @@ read_exec :: proc(op: ^Operation) {
 		buf,
 		offset,
 	))
-	link_timeout(op, op.read.expires)
+	timers_add(op.l, op, op.read.expires)
 }
 
 @(require_results)
@@ -920,6 +930,10 @@ read_callback :: proc(op: ^Operation, res: i32) -> bool {
 	op.read.read += int(res)
 
 	if op.read.all && op.read.read < len(op.read.buf) {
+		if op._impl.uring.timed_out {
+			op.read.err = .Timeout
+			return true
+		}
 		read_exec(op)
 		return false
 	}
@@ -949,7 +963,7 @@ poll_exec :: proc(op: ^Operation) {
 		events,
 		{},
 	))
-	link_timeout(op, op.poll.expires)
+	timers_add(op.l, op, op.poll.expires)
 }
 
 poll_callback :: proc(op: ^Operation, res: i32) {

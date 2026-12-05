@@ -7,11 +7,9 @@
 #+private
 package nbio
 
-import "core:container/avl"
 import "core:container/pool"
 import "core:container/queue"
 import "core:mem"
-import "core:slice"
 import "core:time"
 
 _FULLY_SUPPORTED :: false
@@ -27,7 +25,6 @@ _backend :: proc(l: ^Event_Loop) -> Backend {
 
 _Event_Loop :: struct {
 	completed: queue.Queue(^Operation),
-	timeouts:  avl.Tree(^Operation),
 }
 
 _Handle :: uintptr
@@ -58,9 +55,7 @@ _Read :: struct {}
 
 _Write :: struct {}
 
-_Timeout :: struct {
-	expires: time.Time,
-}
+_Timeout :: struct {}
 
 _Poll :: struct {}
 
@@ -74,40 +69,16 @@ _Splice :: struct {}
 
 _Remove :: struct {}
 
-_Link_Timeout :: struct {}
-
 _init :: proc(l: ^Event_Loop, allocator: mem.Allocator) -> (rerr: General_Error) {
 	l.completed.data.allocator = allocator
-
-	avl.init_cmp(&l.timeouts, timeouts_cmp, allocator)
-
 	return nil
-
-	timeouts_cmp :: #force_inline proc(a, b: ^Operation) -> slice.Ordering {
-		switch {
-		case a.timeout._impl.expires._nsec < b.timeout._impl.expires._nsec:
-			return .Less
-		case a.timeout._impl.expires._nsec > b.timeout._impl.expires._nsec:
-			return .Greater
-		case uintptr(a) < uintptr(b):
-			return .Less
-		case uintptr(a) > uintptr(b):
-			return .Greater
-		case:
-			assert(a == b)
-			return .Equal
-		}
-	}
 }
 
 _destroy :: proc(l: ^Event_Loop) {
 	queue.destroy(&l.completed)
-	avl.destroy(&l.timeouts, false)
 }
 
 __tick :: proc(l: ^Event_Loop, timeout: time.Duration) -> General_Error {
-	l.now = time.now()
-
 	for op in queue.pop_front_safe(&l.completed) {
 		if !op._impl.removed {
 			op.cb(op)
@@ -117,22 +88,12 @@ __tick :: proc(l: ^Event_Loop, timeout: time.Duration) -> General_Error {
 		}
 	}
 
-	iter := avl.iterator(&l.timeouts, .Forward)
-	for node in avl.iterator_next(&iter) {
-		op := node.value
-		cexpires := time.diff(l.now, op.timeout._impl.expires)
-
-		done := cexpires <= 0
-		if done {
-			op.cb(op)
-			avl.remove_node(&l.timeouts, node)
-			if !op.detached {
-				pool.put(&l.operation_pool, op)
-			}
-			continue
+	for op in timers_pop_expired(l) {
+		assert(!op._impl.removed)
+		op.cb(op)
+		if !op.detached {
+			pool.put(&l.operation_pool, op)
 		}
-
-		break
 	}
 
 	return nil
@@ -149,11 +110,10 @@ _listen :: proc(socket: TCP_Socket, backlog := 1000) -> Listen_Error {
 _exec :: proc(op: ^Operation) {
 	switch op.type {
 	case .Timeout:
-		_, _, err := avl.find_or_insert(&op.l.timeouts, op)
-		if err != nil {
-			panic("nbio: allocation failure")
+		if op.timeout.duration > 0 {
+			timers_add(op.l, op, time.time_add(op.l.now, op.timeout.duration))
+			return
 		}
-		return
 	case .Accept:
 		op.accept.err = .Network_Unreachable
 	case .Close:
@@ -184,7 +144,7 @@ _exec :: proc(op: ^Operation) {
 		op.open.err = FS_Error.Unsupported
 	case .Stat:
 		op.stat.err = .Unsupported
-	case .None, ._Link_Timeout, ._Remove, ._Splice:
+	case .None, ._Remove, ._Splice:
 		fallthrough
 	case:
 		unreachable()
@@ -197,14 +157,12 @@ _exec :: proc(op: ^Operation) {
 }
 
 _remove :: proc(target: ^Operation) {
-	#partial switch target.type {
-	case .Timeout:
-		avl.remove_value(&target.l.timeouts, target)
+	was_armed := timers_remove(target.l, target)
+	target._impl.removed = true
+	if target.type == .Timeout && was_armed {
 		if !target.detached {
 			pool.put(&target.l.operation_pool, target)
 		}
-	case:
-		target._impl.removed = true
 	}
 }
 
