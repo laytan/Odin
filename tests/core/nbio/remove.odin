@@ -93,8 +93,8 @@ remove_multiple_poll :: proc(t: ^testing.T) {
 
 		hit: bool
 
-		first := nbio.poll(removed_sock, .Receive, on_poll)
-		nbio.poll_poly2(kept_sock, .Receive, t, &hit, on_poll2)
+		first := nbio.poll(removed_sock, {.Receive}, on_poll)
+		nbio.poll_poly2(kept_sock, {.Receive}, t, &hit, on_poll2)
 
 		on_poll :: proc(op: ^nbio.Operation) {
 			log.error("shouldn't be called")
@@ -102,6 +102,7 @@ remove_multiple_poll :: proc(t: ^testing.T) {
 
 		on_poll2 :: proc(op: ^nbio.Operation, t: ^testing.T, hit: ^bool) {
 			ev(t, op.poll.result, nbio.Poll_Result.Ready)
+			ev(t, op.poll.ready, nbio.Poll_Events{.Receive})
 			hit^ = true
 		}
 

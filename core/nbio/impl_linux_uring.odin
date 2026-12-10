@@ -933,11 +933,16 @@ read_callback :: proc(op: ^Operation, res: i32) -> bool {
 poll_exec :: proc(op: ^Operation) {
 	assert(op.type == .Poll)
 
-	events: linux.Fd_Poll_Events
-	switch op.poll.event {
-	case .Receive: events = { .IN }
-	case .Send:    events = { .OUT }
+	if op.poll.events == {} {
+		op.poll.result = .Invalid_Argument
+		_, err := queue.push_back(&op.l.uring.completed, op)
+		ensure(err == nil, "completed queue allocation failure")
+		return
 	}
+
+	events: linux.Fd_Poll_Events
+	if .Receive in op.poll.events { events += { .IN } }
+	if .Send    in op.poll.events { events += { .OUT } }
 
 	fd: linux.Fd
 	switch sock in op.poll.socket {
@@ -969,6 +974,19 @@ poll_callback :: proc(op: ^Operation, res: i32) {
 		}
 
 		return
+	}
+
+	revents := transmute(linux.Fd_Poll_Events)u16(res)
+	if .NVAL in revents {
+		op.poll.result = .Invalid_Argument
+		return
+	}
+
+	if .Receive in op.poll.events && revents & {.IN, .PRI, .ERR, .HUP, .RDHUP} != {} {
+		op.poll.ready += {.Receive}
+	}
+	if .Send in op.poll.events && revents & {.OUT, .ERR, .HUP} != {} {
+		op.poll.ready += {.Send}
 	}
 
 	op.poll.result = .Ready
@@ -1184,7 +1202,7 @@ sendfile_callback :: proc(op: ^Operation, res: i32) -> bool {
 
 			debug("sendfile needs to poll")
 
-			poll_op := prep_poll(op.sendfile.socket, .Send, proc(poll_op: ^Operation) {
+			poll_op := prep_poll(op.sendfile.socket, {.Send}, proc(poll_op: ^Operation) {
 				sendfile_op := (^Operation)(poll_op.user_data[0])
 				sendfile_op.sendfile._impl.child = nil
 				#partial switch poll_op.poll.result {
