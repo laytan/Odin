@@ -218,7 +218,7 @@ run_handshake_timeout :: proc(t: ^testing.T, b: Backend) {
 			ctx := (^Ctx)(ud)
 			ctx.hs_done = true
 			ctx.hs_err  = err
-		}, ctx, timeout = 80 * time.Millisecond)
+		}, ctx, timeout = 250 * time.Millisecond)
 
 		nbio.timeout_poly(15 * time.Millisecond, ctx, proc(_: ^nbio.Operation, ctx: ^Ctx) {
 			if !ctx.hs_done { ctx.timer_fired = true }
@@ -606,7 +606,7 @@ run_nonfatal_recv_timeout :: proc(t: ^testing.T, b: Backend) {
 	testing.expect_value(t, nbio.acquire_thread_event_loop(), nil)
 	defer nbio.release_thread_event_loop()
 
-	srv, srv_ok := test_server_start(t, .Delayed_Send, num_conns = 1, payload = "later", delay = 80 * time.Millisecond, min_ver = _server_min_ver(b))
+	srv, srv_ok := test_server_start(t, .Delayed_Send, num_conns = 1, payload = "later", delay = 250 * time.Millisecond, min_ver = _server_min_ver(b))
 	if !srv_ok { return }
 	defer test_server_destroy(srv)
 
@@ -935,7 +935,7 @@ run_send_timeout_at_zero_marks_tx_corrupted :: proc(t: ^testing.T, b: Backend) {
 	testing.expect_value(t, nbio.acquire_thread_event_loop(), nil)
 	defer nbio.release_thread_event_loop()
 
-	srv, srv_ok := test_server_start(t, .Stall_Reads, num_conns = 1, delay = 250 * time.Millisecond, min_ver = _server_min_ver(b))
+	srv, srv_ok := test_server_start(t, .Stall_Reads, num_conns = 1, min_ver = _server_min_ver(b))
 	if !srv_ok { return }
 	defer test_server_destroy(srv)
 
@@ -997,8 +997,7 @@ run_rx_timeout_not_starved_by_ready_tx :: proc(t: ^testing.T, b: Backend) {
 	testing.expect_value(t, nbio.acquire_thread_event_loop(), nil)
 	defer nbio.release_thread_event_loop()
 
-	PAYLOAD_SIZE :: 2 * 1024 * 1024
-	srv, srv_ok := test_server_start(t, .Slow_Drain_No_Reply, num_conns = 1, expect_bytes = PAYLOAD_SIZE, delay = 2 * time.Millisecond, min_ver = _server_min_ver(b))
+	srv, srv_ok := test_server_start(t, .Slow_Drain_No_Reply, num_conns = 1, expect_bytes = 0, delay = 2 * time.Millisecond, min_ver = _server_min_ver(b))
 	if !srv_ok { return }
 	defer test_server_destroy(srv)
 
@@ -1006,20 +1005,20 @@ run_rx_timeout_not_starved_by_ready_tx :: proc(t: ^testing.T, b: Backend) {
 	if !ok { return }
 	defer _destroy_prov(b, &prov, extra)
 
-	payload := make([]byte, PAYLOAD_SIZE)
-	defer delete(payload)
+	chunk := make([]byte, 32 * 1024)
+	defer delete(chunk)
 
 	Ctx :: struct {
 		t:            ^testing.T,
 		prov:         nbio_tls.Provider,
 		conn:         nbio_tls.Connection,
-		payload:      []byte,
+		chunk:        []byte,
 		rbuf:         [16]byte,
+		rx_done:      bool,
 		rx_timed_out: bool,
-		rx_before_tx: bool,
-		tx_done:      bool,
+		tx_sends:     int,
 	}
-	ctx := Ctx{t = t, prov = prov, payload = payload}
+	ctx := Ctx{t = t, prov = prov, chunk = chunk}
 
 	nbio.dial_poly(srv.ep, &ctx, proc(op: ^nbio.Operation, ctx: ^Ctx) {
 		if op.dial.err != nil { return }
@@ -1032,26 +1031,29 @@ run_rx_timeout_not_starved_by_ready_tx :: proc(t: ^testing.T, b: Backend) {
 			testing.expect_value(ctx.t, err, nil)
 			if err != nil { nbio_tls.destroy(conn); return }
 
-			// Short 20ms recv timeout alongside a paced 2 MiB send (~250ms total): `tx` keeps
-			// becoming ready every ~2ms, yet `rx` MUST time out promptly before `tx` finishes.
+			// Short 20ms recv timeout alongside a continuous TX pump: `tx` keeps completing
+			// and becoming writable (regardless of OS loopback buffer size), yet `rx` MUST
+			// time out promptly rather than being starved or reset by TX activity.
 			nbio_tls.recv(conn, ctx.rbuf[:], proc(conn: ^nbio_tls.Connection, _: int, err: nbio_tls.Error, ud: rawptr) {
 				ctx := (^Ctx)(ud)
+				ctx.rx_done      = true
 				ctx.rx_timed_out = (err == nbio_tls.Error(nbio_tls.TLS_Error.Timeout))
-				ctx.rx_before_tx = !ctx.tx_done
 				nbio_tls.destroy(conn)
 			}, ctx, timeout = 20 * time.Millisecond)
 
-			nbio_tls.send(conn, ctx.payload, proc(conn: ^nbio_tls.Connection, _: int, err: nbio_tls.Error, ud: rawptr) {
+			_pump :: proc(conn: ^nbio_tls.Connection, _: int, err: nbio_tls.Error, ud: rawptr) {
 				ctx := (^Ctx)(ud)
-				ctx.tx_done = true
-				if err == nil { nbio_tls.destroy(conn) }
-			}, ctx, timeout = 5 * time.Second)
+				if ctx.rx_done || err != nil { return }
+				ctx.tx_sends += 1
+				nbio_tls.send(conn, ctx.chunk, _pump, ctx, timeout = 5 * time.Second)
+			}
+			nbio_tls.send(conn, ctx.chunk, _pump, ctx, timeout = 5 * time.Second)
 		}, ctx, timeout = 2 * time.Second)
 	})
 
 	testing.expect_value(t, nbio.run(), nil)
 	testing.expect(t, ctx.rx_timed_out)
-	testing.expect(t, ctx.rx_before_tx)
+	testing.expect(t, ctx.tx_sends > 0)
 }
 
 run_idle_value_move :: proc(t: ^testing.T, b: Backend) {

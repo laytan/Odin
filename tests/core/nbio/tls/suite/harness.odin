@@ -284,6 +284,7 @@ Test_TLS_Server :: struct {
 	payload:      string,
 	delay:        time.Duration,
 	expect_bytes: int,
+	stop:         sync.Futex,
 }
 
 @(rodata)
@@ -442,12 +443,14 @@ test_server_start :: proc(
 
 				case .Delayed_Send:
 					if s.delay > 0 {
-						time.sleep(s.delay)
+						_ = sync.futex_wait_with_timeout(&s.stop, 0, s.delay)
 					}
-					if len(s.payload) > 0 {
-						_ = _ssl_api.SSL_write(ssl, raw_data(s.payload), c.int(len(s.payload)))
+					if sync.atomic_load(&s.stop) == 0 {
+						if len(s.payload) > 0 {
+							_ = _ssl_api.SSL_write(ssl, raw_data(s.payload), c.int(len(s.payload)))
+						}
+						_ = _ssl_api.SSL_shutdown(ssl)
 					}
-					_ = _ssl_api.SSL_shutdown(ssl)
 
 				case .Drain_And_Echo_Count:
 					buf: [32 * 1024]byte
@@ -465,13 +468,17 @@ test_server_start :: proc(
 
 				case .Stall_Reads:
 					if s.delay > 0 {
-						time.sleep(s.delay)
+						_ = sync.futex_wait_with_timeout(&s.stop, 0, s.delay)
+					} else {
+						for sync.atomic_load(&s.stop) == 0 {
+							sync.futex_wait(&s.stop, 0)
+						}
 					}
 
 				case .Slow_Drain_No_Reply:
 					buf: [16 * 1024]byte
 					total := 0
-					for total < s.expect_bytes {
+					for s.expect_bytes == 0 || total < s.expect_bytes {
 						n := _ssl_api.SSL_read(ssl, &buf[0], c.int(len(buf)))
 						if n <= 0 { break }
 						total += int(n)
@@ -491,6 +498,8 @@ test_server_start :: proc(
 
 test_server_destroy :: proc(srv: ^Test_TLS_Server) {
 	if srv == nil { return }
+	sync.atomic_store(&srv.stop, 1)
+	sync.futex_broadcast(&srv.stop)
 	net.close(srv.listener)
 	if srv.th != nil {
 		thread.join(srv.th)
