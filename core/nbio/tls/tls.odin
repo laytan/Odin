@@ -1,0 +1,337 @@
+#+vet explicit-allocators
+#+build !js
+package nbio_tls
+
+import "base:runtime"
+
+import "core:log"
+import "core:nbio"
+import "core:net"
+import "core:strings"
+import "core:time"
+
+TLS_DEBUG :: #config(TLS_DEBUG, false)
+
+@(disabled=!TLS_DEBUG)
+_debugf :: proc(format: string, args: ..any, location := #caller_location) {
+	log.debugf(format, ..args, location = location)
+}
+
+DEFAULT_CLOSE_TIMEOUT :: 100 * time.Millisecond
+
+TLS_Error :: enum {
+	None,
+	No_Provider,
+	Invalid_Hostname,
+	Handshake_Failed,
+	Handshake_Timeout,
+	Certificate_Invalid,
+	Certificate_Expired,
+	Certificate_Unknown_CA,
+	Certificate_Hostname_Mismatch,
+	Protocol_Version,
+	Alert_Fatal,
+	Close_Notify,
+	Timeout,
+	Closed,
+	Canceled,
+	Unsupported,
+	Backend_Error,
+}
+
+Error :: union #shared_nil {
+	TLS_Error,
+	net.TCP_Send_Error,
+	net.TCP_Recv_Error,
+	runtime.Allocator_Error,
+}
+
+Callback    :: #type proc(conn: ^Connection, err: Error, user_data: rawptr)
+IO_Callback :: #type proc(conn: ^Connection, n: int, err: Error, user_data: rawptr)
+
+Provider_VTable :: struct {
+	provider_destroy:   proc(ctx: rawptr),
+
+	connection_init:    proc(conn: ^Connection, hostname: string) -> Error,
+	connection_destroy: proc(conn: ^Connection),
+	handshake:          proc(conn: ^Connection, cb: Callback, user_data: rawptr, timeout: time.Duration),
+	send:               proc(conn: ^Connection, bufs: [][]byte, cb: IO_Callback, user_data: rawptr, timeout: time.Duration),
+	recv:               proc(conn: ^Connection, buf: []byte, cb: IO_Callback, user_data: rawptr, timeout: time.Duration),
+	close:              proc(conn: ^Connection, cb: Callback, user_data: rawptr, timeout: time.Duration),
+
+	// Optional (nil is a no-op): cancels all in-flight async operations on `conn`,
+	// completing their callbacks with `TLS_Error.Canceled`.
+	cancel:             proc(conn: ^Connection),
+
+	// Optional (nil if unsupported): zero-copy file TX when backend has kernel TLS (KTLS) active.
+	// `nbytes` may be `nbio.SEND_ENTIRE_FILE` (-1). Loops until all requested bytes are sent
+	// (or EOF / error / timeout / cancel).
+	// Returns `TLS_Error.Unsupported` when KTLS TX offload is not active on `conn`.
+	sendfile:           proc(conn: ^Connection, file: nbio.Handle, offset: int, nbytes: int, cb: IO_Callback, user_data: rawptr, timeout: time.Duration),
+
+	// Optional (nil if unsupported): returns the ALPN protocol negotiated during handshake
+	// (e.g. `"h2"`, `"http/1.1"`), or `""` if none was negotiated. The returned string is
+	// valid until `conn` is destroyed.
+	alpn_protocol:      proc(conn: ^Connection) -> string,
+}
+
+Provider :: struct {
+	ctx:    rawptr,
+	vtable: ^Provider_VTable,
+}
+
+Connection :: struct {
+	provider:  Provider,
+	handle:    rawptr,
+	socket:    nbio.TCP_Socket,
+	allocator: runtime.Allocator,
+}
+
+destroy :: proc {
+	provider_destroy,
+	connection_destroy,
+}
+
+send :: proc {
+	send_bytes,
+	send_bufs,
+}
+
+provider_destroy :: proc(p: ^Provider) {
+	if p == nil { return }
+	if p.vtable != nil && p.vtable.provider_destroy != nil {
+		p.vtable.provider_destroy(p.ctx)
+	}
+	p^ = {}
+}
+
+@(require_results)
+connection_init :: proc(
+	conn:      ^Connection,
+	provider:  Provider,
+	socket:    nbio.TCP_Socket,
+	hostname:  string = "",
+	allocator := context.allocator,
+) -> Error {
+	if conn == nil {
+		return TLS_Error.Closed
+	}
+	if provider.vtable == nil || provider.vtable.connection_init == nil {
+		conn^ = {}
+		return TLS_Error.No_Provider
+	}
+	if strings.index_byte(hostname, 0) >= 0 {
+		conn^ = {}
+		return TLS_Error.Invalid_Hostname
+	}
+	conn^ = Connection{
+		provider  = provider,
+		socket    = socket,
+		allocator = allocator,
+	}
+	if err := provider.vtable.connection_init(conn, hostname); err != nil {
+		_debugf("[nbio/tls] connection_init(%q) failed: %v", hostname, err)
+		conn^ = {}
+		return err
+	}
+	_debugf("[nbio/tls] connection_init(%q) ok", hostname)
+	return nil
+}
+
+connection_destroy :: proc(conn: ^Connection) {
+	if conn == nil { return }
+	if conn.provider.vtable != nil && conn.provider.vtable.connection_destroy != nil {
+		conn.provider.vtable.connection_destroy(conn)
+	}
+	conn^ = {}
+}
+
+handshake :: proc(
+	conn:      ^Connection,
+	cb:        Callback,
+	user_data: rawptr = nil,
+	timeout:   time.Duration = nbio.NO_TIMEOUT,
+) {
+	assert(conn != nil && conn.provider.vtable != nil && conn.provider.vtable.handshake != nil)
+	conn.provider.vtable.handshake(conn, cb, user_data, timeout)
+}
+
+send_bytes :: proc(
+	conn:      ^Connection,
+	buf:       []byte,
+	cb:        IO_Callback,
+	user_data: rawptr = nil,
+	timeout:   time.Duration = nbio.NO_TIMEOUT,
+) {
+	bufs := [1][]byte{buf}
+	send_bufs(conn, bufs[:], cb, user_data, timeout)
+}
+
+send_bufs :: proc(
+	conn:      ^Connection,
+	bufs:      [][]byte,
+	cb:        IO_Callback,
+	user_data: rawptr = nil,
+	timeout:   time.Duration = nbio.NO_TIMEOUT,
+) {
+	assert(conn != nil && conn.provider.vtable != nil && conn.provider.vtable.send != nil)
+	conn.provider.vtable.send(conn, bufs, cb, user_data, timeout)
+}
+
+recv :: proc(
+	conn:      ^Connection,
+	buf:       []byte,
+	cb:        IO_Callback,
+	user_data: rawptr = nil,
+	timeout:   time.Duration = nbio.NO_TIMEOUT,
+) {
+	assert(conn != nil && conn.provider.vtable != nil && conn.provider.vtable.recv != nil)
+	conn.provider.vtable.recv(conn, buf, cb, user_data, timeout)
+}
+
+close :: proc(
+	conn:      ^Connection,
+	cb:        Callback = nil,
+	user_data: rawptr = nil,
+	timeout:   time.Duration = DEFAULT_CLOSE_TIMEOUT,
+) {
+	assert(conn != nil && conn.provider.vtable != nil && conn.provider.vtable.close != nil)
+	conn.provider.vtable.close(conn, cb, user_data, timeout)
+}
+
+cancel :: proc(conn: ^Connection) {
+	if conn == nil || conn.provider.vtable == nil || conn.provider.vtable.cancel == nil {
+		return
+	}
+	conn.provider.vtable.cancel(conn)
+}
+
+_Sendfile_Err_Args :: struct {
+	conn: ^Connection,
+	cb:   IO_Callback,
+	ud:   rawptr,
+	err:  TLS_Error,
+}
+
+_on_sendfile_err_tick :: proc(_: ^nbio.Operation, args: _Sendfile_Err_Args) {
+	if args.conn != nil && args.conn.handle != nil && args.cb != nil {
+		args.cb(args.conn, 0, args.err, args.ud)
+	}
+}
+
+_defer_sendfile_err :: proc(conn: ^Connection, cb: IO_Callback, user_data: rawptr, err: TLS_Error) {
+	if cb == nil { return }
+	if nbio.current_thread_event_loop() != nil {
+		args := _Sendfile_Err_Args{conn = conn, cb = cb, ud = user_data, err = err}
+		nbio.next_tick_poly(args, _on_sendfile_err_tick)
+		return
+	}
+	cb(conn, 0, err, user_data)
+}
+
+sendfile :: proc(
+	conn:      ^Connection,
+	file:      nbio.Handle,
+	cb:        IO_Callback,
+	user_data: rawptr = nil,
+	offset:    int = 0,
+	nbytes:    int = nbio.SEND_ENTIRE_FILE,
+	timeout:   time.Duration = nbio.NO_TIMEOUT,
+) {
+	assert(conn != nil && conn.provider.vtable != nil)
+	if conn.provider.vtable.sendfile == nil {
+		_defer_sendfile_err(conn, cb, user_data, .Unsupported)
+		return
+	}
+	if offset < 0 || (nbytes < 0 && nbytes != nbio.SEND_ENTIRE_FILE) {
+		_defer_sendfile_err(conn, cb, user_data, .Backend_Error)
+		return
+	}
+	conn.provider.vtable.sendfile(conn, file, offset, nbytes, cb, user_data, timeout)
+}
+
+@(require_results)
+alpn_protocol :: proc(conn: ^Connection) -> string {
+	if conn == nil || conn.provider.vtable == nil || conn.provider.vtable.alpn_protocol == nil {
+		return ""
+	}
+	return conn.provider.vtable.alpn_protocol(conn)
+}
+
+// --- Shared internal helpers for providers ---
+
+// Inline scatter/gather descriptor copy (3 inline slots, matching `core:nbio`'s `Bufs(3)`).
+_BUF_LIST_INLINE :: 3
+
+_Buf_List :: struct {
+	inline_bufs: [_BUF_LIST_INLINE][]byte,
+	heap_bufs:   [^][]byte,
+	count:       int,
+}
+
+_buf_list_init :: proc(dst: ^_Buf_List, bufs: [][]byte, allocator: runtime.Allocator) -> runtime.Allocator_Error {
+	dst^ = {}
+	if len(bufs) == 0 {
+		return nil
+	}
+	if len(bufs) <= _BUF_LIST_INLINE {
+		copy(dst.inline_bufs[:], bufs)
+		dst.count = len(bufs)
+		return nil
+	}
+	cloned, err := make([][]byte, len(bufs), allocator)
+	if err != nil {
+		return err
+	}
+	copy(cloned, bufs)
+	dst.heap_bufs = raw_data(cloned)
+	dst.count     = len(bufs)
+	return nil
+}
+
+_buf_list_slice :: proc(bl: ^_Buf_List) -> [][]byte {
+	if bl.heap_bufs != nil {
+		return bl.heap_bufs[:bl.count]
+	}
+	return bl.inline_bufs[:bl.count]
+}
+
+_buf_list_destroy :: proc(bl: ^_Buf_List, allocator: runtime.Allocator) {
+	if bl.heap_bufs != nil {
+		delete(bl.heap_bufs[:bl.count], allocator)
+	}
+	bl^ = {}
+}
+
+// Closes `sock` via `nbio.close`, which handles active event loops (including Linux
+// `epoll` cleanup) and falls back to synchronous close when no loop is active.
+_close_socket :: proc(sock: nbio.TCP_Socket) {
+	if sock != {} {
+		nbio.close(sock)
+	}
+}
+
+_apply_socket_timeout :: proc(sock: net.TCP_Socket, opt: net.Socket_Option, timeout: time.Duration) {
+	if timeout > 0 {
+		// Windows SO_RCVTIMEO/SO_SNDTIMEO uses millisecond precision where 0 means infinite.
+		effective := timeout < time.Millisecond ? time.Millisecond : timeout
+		_ = net.set_option(sock, opt, effective)
+	} else {
+		_ = net.set_option(sock, opt, time.Duration(0))
+	}
+}
+
+_deadline :: proc(timeout: time.Duration) -> time.Time {
+	return timeout > 0 ? time.time_add(nbio.now(), timeout) : {}
+}
+
+_remaining_timeout :: proc(deadline: time.Time) -> (rem: time.Duration, expired: bool) {
+	if deadline == {} {
+		return nbio.NO_TIMEOUT, false
+	}
+	rem = time.diff(nbio.now(), deadline)
+	if rem <= 0 {
+		return 0, true
+	}
+	return rem, false
+}
