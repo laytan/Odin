@@ -77,7 +77,8 @@ Socket_State :: struct {
 	err:      Error,
 	err_lock: sync.Benaphore,
 
-	secrets: Connection_Secrets,
+	engine:      Engine,
+	rx_incoming: [dynamic]byte,
 
 	rx_closed:  bool,
 	handshaked: bool,
@@ -113,14 +114,16 @@ close :: proc(socket: ^Socket, max_close_wait := 100 * time.Millisecond) {
 		net.close(socket.fd)
 
 		socket.fd = net.TCP_Socket{}
-		clear_connection_secrets(&socket._state.secrets)
+		engine_destroy(&socket._state.engine)
+		delete(socket._state.rx_incoming)
+		socket._state.rx_incoming = nil
 
 		socket_set_error(socket, orig_err)
 		return
 	}
 
 	// Try to send a Close_Notify.
-	worker_send_alert(socket, .Close_Notify)
+	worker_send_close_notify(socket)
 
 	// Close the channels so the worker threads will terminate,
 	// assuming they are not blocked on send/recv.
@@ -143,7 +146,9 @@ close :: proc(socket: ^Socket, max_close_wait := 100 * time.Millisecond) {
 	destroy_workers(socket)
 
 	socket.fd = net.TCP_Socket{}
-	clear_connection_secrets(&socket._state.secrets)
+	engine_destroy(&socket._state.engine)
+	delete(socket._state.rx_incoming)
+	socket._state.rx_incoming = nil
 	destroy_channels(socket)
 	socket._state.handshaked = false
 
@@ -244,6 +249,12 @@ recv :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error) {
 	}
 
 	return resp.n, resp.err
+}
+
+// alpn_protocol_string returns the IANA wire protocol string for `p` (or `""` for `.None`).
+@(require_results)
+alpn_protocol_string :: proc(p: Alpn_Protocols) -> string {
+	return ALPN_STRINGS[p]
 }
 
 // socket_error returns the error status of a Socket.

@@ -3,7 +3,6 @@ package tls
 import "base:runtime"
 import "core:bytes"
 import "core:crypto"
-import "core:crypto/aes"
 import "core:crypto/cert_store"
 import "core:crypto/ecdh"
 import "core:crypto/ecdsa"
@@ -22,7 +21,7 @@ import "core:sync/chan"
 import "core:time"
 import "core:thread"
 
-@(private="file")
+@(private)
 MAX_SERVER_RESPONSES_SIZE :: 256 * 1024
 
 // client_handshake performs a TLS handshake given an established
@@ -53,7 +52,6 @@ client_handshake :: proc(
 	err := _client_handshake(
 		socket,
 		net_socket,
-		SUPPORTED_GROUPS,
 		host_name,
 		store,
 		alpn_protocols,
@@ -62,7 +60,9 @@ client_handshake :: proc(
 		allocator,
 	)
 	if err != nil {
-		clear_connection_secrets(&socket._state.secrets)
+		engine_destroy(&socket._state.engine)
+		delete(socket._state.rx_incoming)
+		socket._state.rx_incoming = nil
 	}
 	return socket_set_error(socket, err)
 }
@@ -71,7 +71,6 @@ client_handshake :: proc(
 _client_handshake :: proc(
 	socket:               ^Socket,
 	net_socket:           net.TCP_Socket,
-	supported_groups:     []Named_Group,
 	host_name:            string,
 	store:                ^cert_store.Store,
 	alpn_protocols:       []Alpn_Protocols,
@@ -79,472 +78,52 @@ _client_handshake :: proc(
 	unsafe_secret_logger: ^os.File,
 	allocator:            runtime.Allocator,
 ) -> Error {
-	if len(host_name) > SNI_MAX_HOSTNAME_SIZE {
-		return General_Error.Invalid_SNI_Hostname
-	}
-
-	// `server_name` MUST be a FQDN and not an IP address.
-	sni_host := net.parse_address(host_name) == nil ? host_name : ""
-
-	record_data: [TLS13_MAX_RECORD_SIZE+TLS13_MAX_AEAD_OVERHEAD]byte = ---
-	record_buf: Buffer
-	buffer_init(&record_buf, record_data[:])
-
-	cipher_suites: []Cipher_Suite
-	switch aes.is_hardware_accelerated() {
-	case true:
-		cipher_suites = CIPHER_SUITES_HW_AES
-	case false:
-		cipher_suites = CIPHER_SUITES
-	}
-
-	running_hash: hash.Context = ---
-
 	socket.fd = net_socket
 	socket.alpn_protocol = .None
 	socket._state.allocator = allocator
 	socket._state.err = nil
 	socket._state.handshaked = false
+	socket._state.rx_closed = false
+	socket._state.rx_incoming.allocator = allocator
 
-	// Generate ephemeral keys.
-	ephemeral_keys: Ephemeral_Keys = ---
-	defer clear_ephemeral_keys(&ephemeral_keys)
-	if !init_ephemeral_keys(&ephemeral_keys, supported_groups) {
-		return General_Error.Failed_Key_Share_Generation
-	}
-
-	// Generate and send ClientHello.
-	buf_client_random, buf_session_id := do_client_hello(
-		socket,
-		&record_buf,
-		&ephemeral_keys,
-		cipher_suites,
-		sni_host,
-		alpn_protocols,
-	) or_return
-	if unsafe_secret_logger == nil {
-		buf_client_random = nil
-	}
-
-	handshake_keys: Handshake_Keys = ---
-	defer clear_handshake_keys(&handshake_keys)
-
-	// Receive and parse ServerHello.
-	do_server_hello(
-		socket,
-		&handshake_keys,
-		&ephemeral_keys,
-		&running_hash,
-		&record_buf,
-		buf_session_id,
-		buf_client_random,
-		cipher_suites,
-		unsafe_secret_logger,
+	engine_init_client(
+		&socket._state.engine,
+		{
+			host_name            = host_name,
+			store                = store,
+			alpn_protocols       = alpn_protocols,
+			unsafe_skip_verify   = unsafe_skip_verify,
+			unsafe_secret_logger = unsafe_secret_logger,
+		},
 		allocator,
 	) or_return
-	defer hash.reset(&running_hash)
 
-	// RFC 9846 Section 5:
-	//
-	//   An implementation may receive an unencrypted record of type
-	//   change_cipher_spec consisting of the single byte value 0x01
-	//   at any time after the first ClientHello message has been sent
-	//   or received and before the peer's Finished message has been
-	//   received and MUST simply drop it without further processing.
-	//
-	// At this point we have an encrypted connection.
-	//
-	// It is perfectly legal to coallece multiple messages up to the
-	// `Finished` into single/multiple records.
-
-	msg_buf: Buffer
-	msg: []byte
-	allow_change_cipher_spec := true
-
-	msgs_buf: Buffer
-	if err := buffer_make(&msgs_buf, MAX_SERVER_RESPONSES_SIZE, allocator); err != nil {
-		buffer_send_alert(&record_buf, socket, .Internal_Error)
-		return err
-	}
-	defer buffer_delete(&msgs_buf, allocator)
-
-	// Receive Encrypted Extensions
-	{
-		msg = buffer_read_handshake_msg(
-			&msgs_buf,
-			&record_buf,
-			socket,
-			true,
-			&allow_change_cipher_spec,
-		) or_return
-
-		handshake_type := Handshake_Type(msg[0])
-		if handshake_type != .Encrypted_Extensions {
-			buffer_send_alert(&record_buf, socket, .Unexpected_Message)
-			return Protocol_Error.Unexpected_Message
-		}
-
-		// Parse the extensions.
-		//
-		// TLS 1.3 allowed extensions, based on ClientHello:
-		//  - application_layer_protocol_negotiation
-		//  - server_name
-		//
-		// Send `illegal_parameter` for anything else.
-		buffer_init(&msg_buf, msg[4:], true)
-
-		// Check `extensions_length`.
-		l := buffer_unread_len(&msg_buf)
-		if l < 2 || l - 2 != int(buffer_unchecked_read_u16(&msg_buf)) {
-			buffer_send_alert(&record_buf, socket, .Decode_Error)
-			return Protocol_Error.Decode_Error
-		}
-
-		got_sni, got_supported_groups: bool
-		for l = buffer_unread_len(&msg_buf); l >= 4; l = buffer_unread_len(&msg_buf) {
-			// None of the buffer_read calls here can fail because we
-			// at least have the extension type/length, and explicitly
-			// check the data length.
-			extension_type := Extension_Type(buffer_unchecked_read_u16(&msg_buf))
-			extension_data, err := buffer_read_opaque_bytes(&msg_buf, 2)
-			if err != nil {
-				buffer_send_early_alert(socket, .Decode_Error)
-				return Protocol_Error.Decode_Error
-			}
-
-			// Now we work off extension_data, so we can send alerts.
-			#partial switch extension_type {
-			case .Server_Name:
-				// RFC 6066 3.
-				//
-				//  In this event, the server SHALL include an
-				//  extension of type "server_name" in the (extended)
-				//  server hello.  The "extension_data" field of this
-				//  extension SHALL be empty.
-				if got_sni || len(sni_host) == 0 {
-					buffer_send_alert(&record_buf, socket, .Illegal_Parameter)
-					return Protocol_Error.Illegal_Parameter
-				}
-				if len(extension_data) != 0 {
-					buffer_send_alert(&record_buf, socket, .Illegal_Parameter)
-					return Protocol_Error.Illegal_Parameter
-				}
-				got_sni = true
-			case .Application_Layer_Protocol_Negotiation:
-				ext_len := len(extension_data)
-				if ext_len < 3 || len(alpn_protocols) == 0 {
-					buffer_send_alert(&record_buf, socket, .Decode_Error)
-					return Protocol_Error.Decode_Error
-				}
-				if socket.alpn_protocol != .None {
-					buffer_send_alert(&record_buf, socket, .Illegal_Parameter)
-					return Protocol_Error.Illegal_Parameter
-				}
-				alpn_ext_len := int(endian.unchecked_get_u16be(extension_data))
-				extension_data = extension_data[2:]
-				if len(extension_data) != alpn_ext_len {
-					buffer_send_alert(&record_buf, socket, .Decode_Error)
-					return Protocol_Error.Decode_Error
-				}
-
-				proto_len := int(extension_data[0])
-				extension_data = extension_data[1:]
-				if len(extension_data) != proto_len {
-					buffer_send_alert(&record_buf, socket, .Decode_Error)
-					return Protocol_Error.Decode_Error
-				}
-				proto_string := transmute(string)(extension_data)
-				for candidate in alpn_protocols {
-					if proto_string == ALPN_STRINGS[candidate] {
-						socket.alpn_protocol = candidate
-						break
-					}
-				}
-				if socket.alpn_protocol == .None {
-					buffer_send_alert(&record_buf, socket, .Illegal_Parameter)
-					return Protocol_Error.Illegal_Parameter
-				}
-			case .Supported_Groups:
-				// RFC 9846 4.7.3.
-				//
-				//   As of TLS 1.3, servers are permitted to send the
-				//   "supported_groups" extension to the client. Clients
-				//   MUST NOT act upon any information found in
-				//   "supported_groups" prior to successful completion
-				//   of the handshake but MAY use the information learned
-				//   from a successfully completed handshake to change
-				//   what groups they use in their "key_share" extension
-				//   in subsequent connections.
-				if got_supported_groups {
-					buffer_send_alert(&record_buf, socket, .Illegal_Parameter)
-					return Protocol_Error.Illegal_Parameter
-				}
-				if len(extension_data) <= 4 || len(extension_data) % 2 != 0 {
-					// We reject `4` as a length because by definition,
-					// there must be at least one entry.
-					buffer_send_alert(&record_buf, socket, .Decode_Error)
-					return Protocol_Error.Decode_Error
-                }
-				groups_len := int(endian.unchecked_get_u16be(extension_data))
-				if groups_len != len(extension_data) - 2 {
-					buffer_send_alert(&record_buf, socket, .Decode_Error)
-					return Protocol_Error.Decode_Error
-				}
-				got_supported_groups = true
-			case:
-				buffer_send_alert(&record_buf, socket, .Illegal_Parameter)
-				return Protocol_Error.Illegal_Parameter
-			}
-		}
-		if buffer_unread_len(&msg_buf) != 0 {
-			buffer_send_alert(&record_buf, socket, .Decode_Error)
-			return Protocol_Error.Decode_Error
-		}
-
-		// Add to session transcript.
-		hash.update(&running_hash, msg)
-
-		buffer_trim_read(&msgs_buf)
-	}
-
-	// Maybe receive CertificateRequest.
-	got_certificate_request: bool
-	certificate_request_ctx: [dynamic; 255]byte
+	out_buf: [ENGINE_MAX_HANDSHAKE_OUT_SIZE]byte = ---
 	for {
-		msg = buffer_read_handshake_msg(
-			&msgs_buf,
-			&record_buf,
-			socket,
-			true,
-			&allow_change_cipher_spec,
-		) or_return
+		status, consumed, produced, herr := engine_handshake(&socket._state.engine, socket._state.rx_incoming[:], out_buf[:])
+		_compact_incoming(&socket._state.rx_incoming, consumed)
 
-		handshake_type := Handshake_Type(msg[0])
-		if handshake_type != .Certificate_Request {
-			break
-		}
-
-		// Parse the message, and set flag to send empty
-		// Certificate prior to client Finished.
-		buffer_init(&msg_buf, msg[4:], true)
-		ctx, err := do_certificate_request(
-			socket,
-			&msg_buf,
-			&record_buf,
-		)
-		if err != nil {
-			// Callee sends alerts for protocol errors.
-			if _, ok := err.(Protocol_Error); !ok {
-				buffer_send_alert(&record_buf, socket, .Decode_Error)
-				return Protocol_Error.Decode_Error
+		switch status {
+		case .Ok:
+			if produced > 0 {
+				_socket_send_all(net_socket, out_buf[:produced]) or_return
 			}
-			return err
+			socket.cipher_suite = socket._state.engine.cipher_suite
+			socket.alpn_protocol = socket._state.engine.alpn_protocol
+		case .Want_Write:
+			_socket_send_all(net_socket, out_buf[:produced]) or_return
+			continue
+		case .Want_Read:
+			_socket_recv_into(net_socket, &socket._state.rx_incoming) or_return
+			continue
+		case .Error:
+			if produced > 0 {
+				_ = _socket_send_all(net_socket, out_buf[:produced])
+			}
+			return herr
 		}
-		append(&certificate_request_ctx, ..ctx)
-		got_certificate_request = true
-
-		// Add to session transcript.
-		hash.update(&running_hash, msg)
-
-		buffer_trim_read(&msgs_buf)
-		msg = nil
-
 		break
 	}
-
-	// Receive Certificate.
-	leaf_cert: x509.Certificate
-	leaf_data: []byte
-	{
-		// We probably already have the Certificate message
-		// from when we looked for the CertificateRequest.
-		if msg == nil {
-			msg = buffer_read_handshake_msg(
-				&msgs_buf,
-				&record_buf,
-				socket,
-				true,
-				&allow_change_cipher_spec,
-			) or_return
-		}
-
-		handshake_type := Handshake_Type(msg[0])
-		if handshake_type != .Certificate {
-			buffer_send_alert(&record_buf, socket, .Unexpected_Message)
-			return Protocol_Error.Unexpected_Message
-		}
-
-		err: Error
-		buffer_init(&msg_buf, msg[4:], true)
-		leaf_cert, leaf_data, err = do_certificate(
-			socket,
-			&msg_buf,
-			&record_buf,
-			host_name,
-			store,
-			unsafe_skip_verify,
-			allocator,
-		)
-		if err != nil {
-			if leaf_data != nil {
-				x509.destroy(&leaf_cert, allocator)
-				delete(leaf_data, allocator)
-			}
-			if _, ok := err.(Protocol_Error); !ok {
-				buffer_send_alert(&record_buf, socket, .Decode_Error)
-				return Protocol_Error.Decode_Error
-			}
-			return err
-		}
-
-		// Add to session transcript.
-		hash.update(&running_hash, msg)
-
-		buffer_trim_read(&msgs_buf)
-	}
-	defer x509.destroy(&leaf_cert, allocator)
-	defer delete(leaf_data, allocator)
-
-	// Receive CertificateVerify.
-	{
-		msg = buffer_read_handshake_msg(
-			&msgs_buf,
-			&record_buf,
-			socket,
-			true,
-			&allow_change_cipher_spec,
-		) or_return
-
-		handshake_type := Handshake_Type(msg[0])
-		if handshake_type != .Certificate_Verify {
-			buffer_send_alert(&record_buf, socket, .Unexpected_Message)
-			return Protocol_Error.Unexpected_Message
-		}
-
-		// Parse the message.
-		buffer_init(&msg_buf, msg[4:], true)
-		if buffer_unread_len(&msg_buf) < 4 {
-			buffer_send_alert(&record_buf, socket, .Decode_Error)
-			return Protocol_Error.Decode_Error
-		}
-		sig_algo := Signature_Scheme(buffer_unchecked_read_u16(&msg_buf))
-		sig_len := int(buffer_unchecked_read_u16(&msg_buf))
-		if sig_len != buffer_unread_len(&msg_buf) {
-			buffer_send_alert(&record_buf, socket, .Decrypt_Error)
-			return Protocol_Error.Decode_Error
-		}
-		hash_algo := signature_scheme_hash(sig_algo)
-		if sig_algo == nil || (hash_algo == .Invalid && sig_algo != .Ed25519) {
-			buffer_send_alert(&record_buf, socket, .Decrypt_Error)
-			return Protocol_Error.Decrypt_Error
-		}
-		sig := buffer_unread_bytes(&msg_buf)
-
-		transcript_hash_buf: [hash.MAX_DIGEST_SIZE]byte = ---
-		transcript_hash := transcript_hash_buf[:hash.digest_size(&running_hash)]
-		hash.final(&running_hash, transcript_hash, true)
-
-		MSG_MAX_LEN :: len(CERTIFICATE_VERIFY_PREFIX) + len(SERVER_CERTIFICATE_VERIFY_PREFIX) + hash.MAX_DIGEST_SIZE
-		sig_msg: [dynamic; MSG_MAX_LEN]byte
-		append(&sig_msg, ..CERTIFICATE_VERIFY_PREFIX[:])
-		append(&sig_msg, ..SERVER_CERTIFICATE_VERIFY_PREFIX[:])
-		append(&sig_msg, ..transcript_hash)
-
-		pk_type := signature_scheme_to_x509_public_key(sig_algo)
-		if pk_type != leaf_cert.public_key_algorithm {
-			buffer_send_alert(&record_buf, socket, .Decrypt_Error)
-			return Protocol_Error.Decrypt_Error
-		}
-
-		// Verify the signature from the key from the certificate.
-		sig_ok: bool
-		#partial switch pk_type {
-		case .RSA:
-			cert_pk: rsa.Public_Key
-			if !rsa.public_key_set_bytes(&cert_pk, leaf_cert.rsa_n, leaf_cert.rsa_e) {
-				break
-			}
-			#partial switch sig_algo {
-			case .Rsa_Pkcs1_Sha256, .Rsa_Pkcs1_Sha384, .Rsa_Pkcs1_Sha512:
-				sig_ok = rsa.verify_pkcs1(&cert_pk, hash_algo, sig_msg[:], sig)
-			case:
-				// TODO:
-				//  - RSASSA-PSS PSS: If the corresponding public key's
-				//    parameters are present, then the parameters in the
-				//    signature MUST be identical to those in the public
-				//    key.
-				salt_len := hash.DIGEST_SIZES[hash_algo]
-				sig_ok = rsa.verify_pss(&cert_pk, hash_algo, salt_len, sig_msg[:], sig)
-			}
-		case .ECDSA_P256, .ECDSA_P384:
-			cert_pk: ecdsa.Public_Key
-			cert_curve: ecdsa.Curve = pk_type == .ECDSA_P256 ? .SECP256R1 : .SECP384R1
-			if !ecdsa.public_key_set_bytes(&cert_pk, cert_curve, leaf_cert.ec_point) {
-				break
-			}
-			sig_ok = ecdsa.verify_asn1(&cert_pk, hash_algo, sig_msg[:], sig)
-		case .Ed25519:
-			cert_pk: ed25519.Public_Key
-			if !ed25519.public_key_set_bytes(&cert_pk, leaf_cert.ec_point) {
-				break
-			}
-			sig_ok = ed25519.verify(&cert_pk, sig_msg[:], sig)
-		case:
-		}
-		if !sig_ok {
-			buffer_send_alert(&record_buf, socket, .Decrypt_Error)
-			return Protocol_Error.Decrypt_Error
-		}
-
-		// Add to session transcript.
-		hash.update(&running_hash, msg)
-
-		buffer_trim_read(&msgs_buf)
-	}
-
-	// Receive Finished.
-	{
-		msg = buffer_read_handshake_msg(
-			&msgs_buf,
-			&record_buf,
-			socket,
-			true,
-			&allow_change_cipher_spec,
-		) or_return
-
-		handshake_type := Handshake_Type(msg[0])
-		if handshake_type != .Finished {
-			buffer_send_alert(&record_buf, socket, .Unexpected_Message)
-			return Protocol_Error.Unexpected_Message
-		}
-
-		if !verify_connection_finished(&socket._state.secrets, &running_hash, msg[4:], true) {
-			buffer_send_alert(&record_buf, socket, .Decrypt_Error)
-			return Protocol_Error.Decrypt_Error
-		}
-
-		// Add to session transcript.
-		hash.update(&running_hash, msg)
-
-		if buffer_unread_len(&msgs_buf) != 0 {
-			buffer_send_alert(&record_buf, socket, .Unexpected_Message)
-			return Protocol_Error.Unexpected_Message
-		}
-	}
-
-	// Send ChangeCipherSpec
-	buffer_send_change_cipher_spec(socket) or_return
-
-	// If a Certificate_Request was received, send a Certificate.
-	if got_certificate_request {
-		buffer_send_empty_certificate(&record_buf, socket, certificate_request_ctx[:]) or_return
-	}
-
-	// Send Finished
-	buffer_send_finished(&record_buf, socket, &running_hash) or_return
-
-	// Switch to the AEAD keys derived from the master secret.
-	finished_connection_secrets(&socket._state.secrets, &handshake_keys, &running_hash)
 
 	// Initialize and start the workers.
 	err: Error
@@ -580,9 +159,8 @@ _client_handshake :: proc(
 	return nil
 }
 
-@(private="file", require_results)
-do_client_hello :: proc(
-	socket:         ^Socket,
+@(private, require_results)
+build_client_hello :: proc(
 	buf:            ^Buffer,
 	ephemeral_keys: ^Ephemeral_Keys,
 	cipher_suites:  []Cipher_Suite,
@@ -799,63 +377,37 @@ do_client_hello :: proc(
 	// NEVER generate such a ClientHello due to the inclusion of a
 	// PQ/T key share.
 
-	buffer_send(buf, socket.fd) or_return
-
 	return buffer_bytes_at(buf, client_random_off)[:RANDOM_SIZE], buffer_bytes_at(buf, session_id_off)[:LEGACY_SESSION_ID_SIZE], nil
 }
 
-@(private="file", require_results)
-do_server_hello :: proc(
-	socket:               ^Socket,
+@(private, require_results)
+parse_server_hello :: proc(
+	server_hello_msg:     []byte,
+	secrets:              ^Connection_Secrets,
 	handshake_keys:       ^Handshake_Keys,
 	ephemeral_keys:       ^Ephemeral_Keys,
 	running_hash:         ^hash.Context,
-	client_hello:         ^Buffer,
+	client_hello_body:    []byte,
 	client_session_id:    []byte,
 	client_random:        []byte,
 	cipher_suites:        []Cipher_Suite,
 	unsafe_secret_logger: ^os.File,
 	allocator:            runtime.Allocator,
-) -> (err: Error) {
-	// Note: Some TLS 1.3 implementations do not bother parsing alerts
-	// sent in response to a ServerHello, as they are not protected by
-	// the handshake key.
-
-	// We need an extra buffer to receive the ServerHello as we do not
-	// know which hash algorithm to use for the transcript hash, and
-	// the ClientHello gets hashed first.
-	record_data: [TLS13_MAX_RECORD_SIZE]byte = ---
-	record_buf: Buffer
-	buffer_init(&record_buf, record_data[:])
-
-	content_type: Content_Type
-	if content_type, err = buffer_recv_unprotected_handshake_record(&record_buf, socket, .Server_Hello); err != nil {
-		if content_type == .Alert {
-			if buffer_unread_len(&record_buf) == 2 {
-				return alert_to_error(
-					Alert_Level(buffer_unchecked_read_u8(&record_buf)),
-					Alert_Description(buffer_unchecked_read_u8(&record_buf)),
-				)
-			}
-			return Protocol_Error.Decode_Error
-		}
-
-		buffer_send_early_alert(socket, error_to_alert(err))
-		return
+) -> (cipher_suite: Cipher_Suite, err: Error) {
+	if len(server_hello_msg) < 4 {
+		return {}, Protocol_Error.Decode_Error
 	}
+	record_buf: Buffer
+	buffer_init(&record_buf, server_hello_msg[4:], true)
 
 	// Ensure we have up to the extensions length field.
 	if buffer_unread_len(&record_buf) < 2 + RANDOM_SIZE + 1 + LEGACY_SESSION_ID_SIZE + 2 + 1 + 2 {
-		// Send `decode_error` alert.
-		buffer_send_early_alert(socket, .Decode_Error)
-		return Protocol_Error.Decode_Error
+		return {}, Protocol_Error.Decode_Error
 	}
 
 	// Check `protocol_version`.
 	if buffer_unchecked_read_u16(&record_buf) != TLS12_PROTOCOL_VERSION {
-		// Send `protocol_version` alert.
-		buffer_send_early_alert(socket, .Protocol_Version)
-		return Protocol_Error.Protocol_Version
+		return {}, Protocol_Error.Protocol_Version
 	}
 
 	// Check `random` to see if it is a HelloRetryRequest,
@@ -867,46 +419,36 @@ do_server_hello :: proc(
 	tmp: [RANDOM_SIZE]byte = ---
 	buffer_unchecked_read_bytes(&record_buf, tmp[:])
 	if bytes.equal(tmp[:], HELLO_RETRY_REQUEST_RANDOM) {
-		// Send `unexpected_message` alert.
-		buffer_send_early_alert(socket, .Unexpected_Message)
-		return Protocol_Error.Unexpected_Message
+		return {}, Protocol_Error.Unexpected_Message
 	}
 
 	// Check `legacy_session_id_echo`.
 	session_id_len := buffer_unchecked_read_u8(&record_buf)
 	if session_id_len != LEGACY_SESSION_ID_SIZE {
-		// Send `illegal_parameter` alert.
-		buffer_send_early_alert(socket, .Illegal_Parameter)
-		return Protocol_Error.Illegal_Parameter
+		return {}, Protocol_Error.Illegal_Parameter
 	}
 	buffer_unchecked_read_bytes(&record_buf, tmp[:])
 	if !bytes.equal(client_session_id, tmp[:]) {
-		// Send `illegal_parameter` alert.
-		buffer_send_early_alert(socket, .Illegal_Parameter)
-		return Protocol_Error.Illegal_Parameter
+		return {}, Protocol_Error.Illegal_Parameter
 	}
 
 	// Parse `cipher_suite`.
-	socket.cipher_suite = Cipher_Suite(buffer_unchecked_read_u16(&record_buf))
-	if _, ok := slice.linear_search(cipher_suites, socket.cipher_suite); !ok {
-		// Send `illegal_parameter` alert.
-		buffer_send_early_alert(socket, .Illegal_Parameter)
-		return Protocol_Error.Illegal_Parameter
+	cipher_suite = Cipher_Suite(buffer_unchecked_read_u16(&record_buf))
+	if _, ok := slice.linear_search(cipher_suites, cipher_suite); !ok {
+		return {}, Protocol_Error.Illegal_Parameter
 	}
-	aead_algo := CIPHER_SUITE_AEAD[socket.cipher_suite]
+	aead_algo := CIPHER_SUITE_AEAD[cipher_suite]
 
 	// Check legacy_compression_method.
 	if buffer_unchecked_read_u8(&record_buf) != 0 {
-		// Send `illegal_parameter` alert.
-		buffer_send_early_alert(socket, .Illegal_Parameter)
-		return Protocol_Error.Illegal_Parameter
+		return {}, Protocol_Error.Illegal_Parameter
 	}
 
 	// Start up the transcript hash and key derivation.
-	hash_algo := CIPHER_SUITE_HASH[socket.cipher_suite]
+	hash_algo := CIPHER_SUITE_HASH[cipher_suite]
 	hash.init(running_hash, hash_algo)
-	hash.update(running_hash, buffer_bytes_at(client_hello, TLS_RECORD_HEADER_SIZE))
-	hash.update(running_hash, buffer_bytes_at(&record_buf, TLS_RECORD_HEADER_SIZE))
+	hash.update(running_hash, client_hello_body)
+	hash.update(running_hash, server_hello_msg)
 
 	init_handshake_keys(handshake_keys, hash_algo)
 
@@ -920,8 +462,7 @@ do_server_hello :: proc(
 	// Send `unsupported_extension` for anything else.
 	extensions_len := int(buffer_unchecked_read_u16(&record_buf))
 	if buffer_unread_len(&record_buf) != extensions_len {
-		buffer_send_early_alert(socket, .Decode_Error)
-		return Protocol_Error.Decode_Error
+		return {}, Protocol_Error.Decode_Error
 	}
 
 	got_version, got_key_share: bool
@@ -936,49 +477,42 @@ extension_loop:
 		extension_type := Extension_Type(buffer_unchecked_read_u16(&record_buf))
 		extension_data: []byte
 		if extension_data, err = buffer_read_opaque_bytes(&record_buf, 2); err != nil {
-			buffer_send_early_alert(socket, .Decode_Error)
-			return Protocol_Error.Decode_Error
+			return {}, Protocol_Error.Decode_Error
 		}
 
 		// Now we work off extension_data, so we can send alerts.
 		#partial switch extension_type {
 		case .Supported_Versions:
 			if got_version {
-				buffer_send_early_alert(socket, .Illegal_Parameter)
-				return Protocol_Error.Illegal_Parameter
+				return {}, Protocol_Error.Illegal_Parameter
 			}
 			got_version = true
 
 			if len(extension_data) != 2 {
-				buffer_send_early_alert(socket, .Decode_Error)
-				return Protocol_Error.Decode_Error
+				return {}, Protocol_Error.Decode_Error
 			}
 			is_tls13 = endian.unchecked_get_u16be(extension_data) == TLS13_PROTOCOL_VERSION
 		case .Key_Share:
 			if got_key_share {
-				buffer_send_early_alert(socket, .Illegal_Parameter)
-				return Protocol_Error.Illegal_Parameter
+				return {}, Protocol_Error.Illegal_Parameter
 			}
 			got_key_share = true
 
 			if len(extension_data) < 4 {
-				buffer_send_early_alert(socket, .Decode_Error)
-				return Protocol_Error.Decode_Error
+				return {}, Protocol_Error.Decode_Error
 			}
 			named_group = Named_Group(endian.unchecked_get_u16be(extension_data))
 			kex_len := int(endian.unchecked_get_u16be(extension_data[2:]))
 			key_share_bytes = extension_data[4:]
 			if kex_len != len(key_share_bytes) {
-				buffer_send_early_alert(socket, .Decode_Error)
-				return Protocol_Error.Decode_Error
+				return {}, Protocol_Error.Decode_Error
 			}
 		case .Pre_Shared_Key:
 			// Unsupported for now, and we treat as an error because
 			// we do not negotiate for it.
 			fallthrough
 		case:
-			buffer_send_early_alert(socket, .Unsupported_Extension)
-			return Protocol_Error.Unsupported_Extension
+			return {}, Protocol_Error.Unsupported_Extension
 		}
 	}
 
@@ -987,16 +521,13 @@ extension_loop:
 	//  - `missing_extension` if no `key_share`.
 	//  - `decode_error` for trailing garbage.
 	if !is_tls13 {
-		buffer_send_early_alert(socket, .Illegal_Parameter)
-		return Protocol_Error.Illegal_Parameter
+		return {}, Protocol_Error.Illegal_Parameter
 	}
 	if !got_key_share {
-		buffer_send_early_alert(socket, .Missing_Extension)
-		return Protocol_Error.Missing_Extension
+		return {}, Protocol_Error.Missing_Extension
 	}
 	if buffer_unread_len(&record_buf) != 0 {
-		buffer_send_early_alert(socket, .Decode_Error)
-		return Protocol_Error.Decode_Error
+		return {}, Protocol_Error.Decode_Error
 	}
 
 	// Key schedule:
@@ -1005,28 +536,209 @@ extension_loop:
 	//  - Derive the handshake_traffic_secrets.
 	//  - Derive the AEAD keys/IVs.
 	if !update_handshake_keys_ephemeral(handshake_keys, ephemeral_keys, named_group, key_share_bytes) {
-		buffer_send_early_alert(socket, .General_Error)
-		return Protocol_Error.General_Error
+		return {}, Protocol_Error.General_Error
 	}
 	clear_ephemeral_keys(ephemeral_keys)
 
-	init_connection_secrets(&socket._state.secrets, handshake_keys, running_hash, aead_algo, true, allocator, client_random, unsafe_secret_logger)
+	init_connection_secrets(secrets, handshake_keys, running_hash, aead_algo, true, allocator, client_random, unsafe_secret_logger)
 
-	return
+	return cipher_suite, nil
 }
 
-@(private="file", require_results)
-do_certificate_request :: proc(
-	socket:             ^Socket,
-	buf:                ^Buffer,
-	record_buf:         ^Buffer,
-) -> (ctx: []byte, err: Error) {
+@(private, require_results)
+parse_encrypted_extensions :: proc(
+	msg_body:       []byte,
+	sni_host:       string,
+	alpn_protocols: []Alpn_Protocols,
+) -> (alpn_protocol: Alpn_Protocols, err: Error) {
+	// Parse the extensions.
+	//
+	// TLS 1.3 allowed extensions, based on ClientHello:
+	//  - application_layer_protocol_negotiation
+	//  - server_name
+	//
+	// Send `illegal_parameter` for anything else.
+	msg_buf: Buffer
+	buffer_init(&msg_buf, msg_body, true)
+
+	// Check `extensions_length`.
+	l := buffer_unread_len(&msg_buf)
+	if l < 2 || l - 2 != int(buffer_unchecked_read_u16(&msg_buf)) {
+		return .None, Protocol_Error.Decode_Error
+	}
+
+	got_sni, got_supported_groups: bool
+	for l = buffer_unread_len(&msg_buf); l >= 4; l = buffer_unread_len(&msg_buf) {
+		// None of the buffer_read calls here can fail because we
+		// at least have the extension type/length, and explicitly
+		// check the data length.
+		extension_type := Extension_Type(buffer_unchecked_read_u16(&msg_buf))
+		extension_data, derr := buffer_read_opaque_bytes(&msg_buf, 2)
+		if derr != nil {
+			return .None, Protocol_Error.Decode_Error
+		}
+
+		// Now we work off extension_data, so we can send alerts.
+		#partial switch extension_type {
+		case .Server_Name:
+			// RFC 6066 3.
+			//
+			//  In this event, the server SHALL include an
+			//  extension of type "server_name" in the (extended)
+			//  server hello.  The "extension_data" field of this
+			//  extension SHALL be empty.
+			if got_sni || len(sni_host) == 0 || len(extension_data) != 0 {
+				return .None, Protocol_Error.Illegal_Parameter
+			}
+			got_sni = true
+		case .Application_Layer_Protocol_Negotiation:
+			ext_len := len(extension_data)
+			if ext_len < 3 || len(alpn_protocols) == 0 {
+				return .None, Protocol_Error.Decode_Error
+			}
+			if alpn_protocol != .None {
+				return .None, Protocol_Error.Illegal_Parameter
+			}
+			alpn_ext_len := int(endian.unchecked_get_u16be(extension_data))
+			extension_data = extension_data[2:]
+			if len(extension_data) != alpn_ext_len {
+				return .None, Protocol_Error.Decode_Error
+			}
+
+			proto_len := int(extension_data[0])
+			extension_data = extension_data[1:]
+			if len(extension_data) != proto_len {
+				return .None, Protocol_Error.Decode_Error
+			}
+			proto_string := transmute(string)(extension_data)
+			for candidate in alpn_protocols {
+				if proto_string == ALPN_STRINGS[candidate] {
+					alpn_protocol = candidate
+					break
+				}
+			}
+			if alpn_protocol == .None {
+				return .None, Protocol_Error.Illegal_Parameter
+			}
+		case .Supported_Groups:
+			// RFC 9846 4.7.3.
+			//
+			//   As of TLS 1.3, servers are permitted to send the
+			//   "supported_groups" extension to the client. Clients
+			//   MUST NOT act upon any information found in
+			//   "supported_groups" prior to successful completion
+			//   of the handshake but MAY use the information learned
+			//   from a successfully completed handshake to change
+			//   what groups they use in their "key_share" extension
+			//   in subsequent connections.
+			if got_supported_groups {
+				return .None, Protocol_Error.Illegal_Parameter
+			}
+			if len(extension_data) <= 4 || len(extension_data) % 2 != 0 {
+				// We reject `4` as a length because by definition,
+				// there must be at least one entry.
+				return .None, Protocol_Error.Decode_Error
+			}
+			groups_len := int(endian.unchecked_get_u16be(extension_data))
+			if groups_len != len(extension_data) - 2 {
+				return .None, Protocol_Error.Decode_Error
+			}
+			got_supported_groups = true
+		case:
+			return .None, Protocol_Error.Illegal_Parameter
+		}
+	}
+	if buffer_unread_len(&msg_buf) != 0 {
+		return .None, Protocol_Error.Decode_Error
+	}
+	return alpn_protocol, nil
+}
+
+@(private, require_results)
+verify_certificate_verify :: proc(
+	msg_body:     []byte,
+	leaf_cert:    ^x509.Certificate,
+	running_hash: ^hash.Context,
+) -> (alert: Alert_Description, err: Error) {
+	msg_buf: Buffer
+	buffer_init(&msg_buf, msg_body, true)
+	if buffer_unread_len(&msg_buf) < 4 {
+		return .Decode_Error, Protocol_Error.Decode_Error
+	}
+	sig_algo := Signature_Scheme(buffer_unchecked_read_u16(&msg_buf))
+	sig_len := int(buffer_unchecked_read_u16(&msg_buf))
+	if sig_len != buffer_unread_len(&msg_buf) {
+		return .Decrypt_Error, Protocol_Error.Decode_Error
+	}
+	hash_algo := signature_scheme_hash(sig_algo)
+	if sig_algo == nil || (hash_algo == .Invalid && sig_algo != .Ed25519) {
+		return .Decrypt_Error, Protocol_Error.Decrypt_Error
+	}
+	sig := buffer_unread_bytes(&msg_buf)
+
+	transcript_hash_buf: [hash.MAX_DIGEST_SIZE]byte = ---
+	transcript_hash := transcript_hash_buf[:hash.digest_size(running_hash)]
+	hash.final(running_hash, transcript_hash, true)
+
+	MSG_MAX_LEN :: len(CERTIFICATE_VERIFY_PREFIX) + len(SERVER_CERTIFICATE_VERIFY_PREFIX) + hash.MAX_DIGEST_SIZE
+	sig_msg: [dynamic; MSG_MAX_LEN]byte
+	append(&sig_msg, ..CERTIFICATE_VERIFY_PREFIX[:])
+	append(&sig_msg, ..SERVER_CERTIFICATE_VERIFY_PREFIX[:])
+	append(&sig_msg, ..transcript_hash)
+
+	pk_type := signature_scheme_to_x509_public_key(sig_algo)
+	if pk_type != leaf_cert.public_key_algorithm {
+		return .Decrypt_Error, Protocol_Error.Decrypt_Error
+	}
+
+	// Verify the signature from the key from the certificate.
+	sig_ok: bool
+	#partial switch pk_type {
+	case .RSA:
+		cert_pk: rsa.Public_Key
+		if !rsa.public_key_set_bytes(&cert_pk, leaf_cert.rsa_n, leaf_cert.rsa_e) {
+			break
+		}
+		#partial switch sig_algo {
+		case .Rsa_Pkcs1_Sha256, .Rsa_Pkcs1_Sha384, .Rsa_Pkcs1_Sha512:
+			sig_ok = rsa.verify_pkcs1(&cert_pk, hash_algo, sig_msg[:], sig)
+		case:
+			// TODO:
+			//  - RSASSA-PSS PSS: If the corresponding public key's
+			//    parameters are present, then the parameters in the
+			//    signature MUST be identical to those in the public
+			//    key.
+			salt_len := hash.DIGEST_SIZES[hash_algo]
+			sig_ok = rsa.verify_pss(&cert_pk, hash_algo, salt_len, sig_msg[:], sig)
+		}
+	case .ECDSA_P256, .ECDSA_P384:
+		cert_pk: ecdsa.Public_Key
+		cert_curve: ecdsa.Curve = pk_type == .ECDSA_P256 ? .SECP256R1 : .SECP384R1
+		if !ecdsa.public_key_set_bytes(&cert_pk, cert_curve, leaf_cert.ec_point) {
+			break
+		}
+		sig_ok = ecdsa.verify_asn1(&cert_pk, hash_algo, sig_msg[:], sig)
+	case .Ed25519:
+		cert_pk: ed25519.Public_Key
+		if !ed25519.public_key_set_bytes(&cert_pk, leaf_cert.ec_point) {
+			break
+		}
+		sig_ok = ed25519.verify(&cert_pk, sig_msg[:], sig)
+	case:
+	}
+	if !sig_ok {
+		return .Decrypt_Error, Protocol_Error.Decrypt_Error
+	}
+	return .Close_Notify, nil
+}
+
+@(private, require_results)
+parse_certificate_request :: proc(buf: ^Buffer) -> (ctx: []byte, err: Error) {
 	ctx = buffer_read_opaque_bytes(buf, 1) or_return
 
 	// Parse extensions.
 	extensions_len := int(buffer_read_u16(buf) or_return)
 	if buffer_unread_len(buf) != extensions_len {
-		buffer_send_alert(record_buf, socket, .Decode_Error)
 		return nil, Protocol_Error.Decode_Error
 	}
 
@@ -1055,7 +767,6 @@ extension_loop:
 		extension_len := len(extension_data)
 
 		if is_certificate_forbidden_extension(extension_type) {
-			buffer_send_alert(record_buf, socket, .Unsupported_Extension)
 			return nil, Protocol_Error.Unsupported_Extension
 		}
 
@@ -1068,11 +779,9 @@ extension_loop:
 			}
 			got_signature_algorithms = true
 			if extension_len % 2 != 0 || extension_len < 4 {
-				buffer_send_alert(record_buf, socket, .Decode_Error)
 				return nil, Protocol_Error.Decode_Error
 			}
 			if int(endian.unchecked_get_u16be(extension_data)) != extension_len - 2 {
-				buffer_send_alert(record_buf, socket, .Decode_Error)
 				return nil, Protocol_Error.Decode_Error
 			}
 			// TODO: When we actually support client certificate auth,
@@ -1124,26 +833,21 @@ extension_loop:
 		}
 	}
 	if !got_signature_algorithms {
-		buffer_send_alert(record_buf, socket, .Missing_Extension)
 		return nil, Protocol_Error.Missing_Extension
 	}
 	if got_duplicate_unsupported {
-		buffer_send_alert(record_buf, socket, .Illegal_Parameter)
 		return nil, Protocol_Error.Illegal_Parameter
 	}
 	if buffer_unread_len(buf) != 0 {
-		buffer_send_alert(record_buf, socket, .Decode_Error)
 		return nil, Protocol_Error.Decode_Error
 	}
 
 	return
 }
 
-@(private="file", require_results)
-do_certificate :: proc(
-	socket:             ^Socket,
+@(private, require_results)
+parse_certificate :: proc(
 	buf:                ^Buffer,
-	record_buf:         ^Buffer,
 	host_name:          string,
 	store:              ^cert_store.Store,
 	unsafe_skip_verify: bool,
@@ -1151,7 +855,6 @@ do_certificate :: proc(
 ) -> (leaf: x509.Certificate, leaf_data: []byte, err: Error) {
 	// `certificate_request_context`
 	if (buffer_read_u8(buf) or_return) != 0 {
-		buffer_send_alert(record_buf, socket, .Illegal_Parameter)
 		return {}, nil, Protocol_Error.Illegal_Parameter
 	}
 
@@ -1179,7 +882,6 @@ do_certificate :: proc(
 		cert_der := buffer_read_opaque_bytes(buf, 3) or_return
 		ext_len := buffer_read_u16(buf) or_return
 		if ext_len != 0 { // We negotiate no extensions.
-			buffer_send_alert(record_buf, socket, .Illegal_Parameter)
 			return leaf, leaf_data, Protocol_Error.Illegal_Parameter
 		}
 
@@ -1196,10 +898,11 @@ do_certificate :: proc(
 			cert^, cert_err = x509.parse(cert_der, allocator)
 			if cert_err == nil {
 				append(&cert_chain, cert) or_return
+			} else {
+				free(cert, allocator)
 			}
 		}
 		if cert_err != nil {
-			buffer_send_alert(record_buf, socket, .Bad_Certificate)
 			return leaf, leaf_data, Protocol_Error.Bad_Certificate
 		}
 
@@ -1207,7 +910,6 @@ do_certificate :: proc(
 	}
 	if n == 0 {
 		// No certificates were found.
-		buffer_send_alert(record_buf, socket, .Illegal_Parameter)
 		return leaf, leaf_data, Protocol_Error.Illegal_Parameter
 	}
 
@@ -1229,7 +931,6 @@ do_certificate :: proc(
 			alert = .Bad_Certificate
 		}
 
-		buffer_send_alert(record_buf, socket, alert)
 		return leaf, leaf_data, alert_to_error(.Fatal, alert)
 	}
 
