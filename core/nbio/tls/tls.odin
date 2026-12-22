@@ -401,16 +401,6 @@ _close_socket :: proc(sock: nbio.TCP_Socket) {
 	}
 }
 
-_apply_socket_timeout :: proc(sock: net.TCP_Socket, opt: net.Socket_Option, timeout: time.Duration) {
-	if timeout > 0 {
-		// Windows SO_RCVTIMEO/SO_SNDTIMEO uses millisecond precision where 0 means infinite.
-		effective := timeout < time.Millisecond ? time.Millisecond : timeout
-		_ = net.set_option(sock, opt, effective)
-	} else {
-		_ = net.set_option(sock, opt, time.Duration(0))
-	}
-}
-
 _map_nbio_send_err :: proc(err: nbio.Send_Error, is_hs: bool) -> Error {
 	#partial switch e in err {
 	case net.TCP_Send_Error:
