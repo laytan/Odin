@@ -7,21 +7,13 @@ import "core:c"
 when ODIN_OS == .Windows {
 	_DEFAULT_SSL_LIB    :: "system:libssl.lib"
 	_DEFAULT_CRYPTO_LIB :: "system:libcrypto.lib"
-} else when ODIN_OS == .Darwin {
-	// Use the versioned soname (`.4` / `.3`) on macOS rather than unversioned `ssl`/`crypto`:
-	// Odin's Darwin linker adds `-L/usr/local/lib` before `-L/opt/homebrew/lib` and user
-	// `-extra-linker-flags`, so unversioned `-lssl` can silently link a legacy OpenSSL 1.1
-	// or LibreSSL dylib instead of OpenSSL 3+/4+ (whose `ERR_*` bitfields and ABI differ).
-	_DEFAULT_SSL_LIB    :: "system:ssl.4"
-	_DEFAULT_CRYPTO_LIB :: "system:crypto.4"
 } else {
 	_DEFAULT_SSL_LIB    :: "system:ssl"
 	_DEFAULT_CRYPTO_LIB :: "system:crypto"
 }
 
 // Library names passed to `foreign import`. Override with `-define:OPENSSL_SSL_LIB=...`
-// and `-define:OPENSSL_CRYPTO_LIB=...` (for example, `system:ssl.3` / `system:crypto.3`
-// on macOS with OpenSSL 3).
+// and `-define:OPENSSL_CRYPTO_LIB=...`.
 OPENSSL_SSL_LIB    :: #config(OPENSSL_SSL_LIB, _DEFAULT_SSL_LIB)
 OPENSSL_CRYPTO_LIB :: #config(OPENSSL_CRYPTO_LIB, _DEFAULT_CRYPTO_LIB)
 
@@ -169,7 +161,8 @@ foreign libssl {
 	TLS_client_method :: proc() -> ^SSL_METHOD ---
 	TLS_server_method :: proc() -> ^SSL_METHOD ---
 
-	SSL_CTX_new                      :: proc(meth: ^SSL_METHOD) -> ^SSL_CTX ---
+	@(link_name="SSL_CTX_new")
+	_SSL_CTX_new                     :: proc(meth: ^SSL_METHOD) -> ^SSL_CTX ---
 	SSL_CTX_free                     :: proc(ctx: ^SSL_CTX) ---
 	SSL_CTX_set_options              :: proc(ctx: ^SSL_CTX, op: Options) -> Options ---
 	SSL_CTX_ctrl                     :: proc(ctx: ^SSL_CTX, cmd: SSL_Ctrl, larg: c.long, parg: rawptr) -> c.long ---
@@ -216,10 +209,20 @@ foreign libcrypto {
 	X509_VERIFY_PARAM_set1_ip     :: proc(param: ^X509_VERIFY_PARAM, ip: [^]u8, iplen: c.size_t) -> c.int ---
 	X509_VERIFY_PARAM_set1_ip_asc :: proc(param: ^X509_VERIFY_PARAM, ipasc: cstring) -> c.int ---
 
+	OpenSSL_version_num :: proc() -> c.ulong ---
+
 	ERR_get_error      :: proc() -> c.ulong ---
 	ERR_peek_error     :: proc() -> c.ulong ---
 	ERR_clear_error    :: proc() ---
 	ERR_error_string_n :: proc(e: c.ulong, buf: [^]u8, len: c.size_t) ---
+}
+
+// Guards against accidentally linking an incompatible older library (such as OpenSSL 1.1 or LibreSSL).
+SSL_CTX_new :: proc "c" (meth: ^SSL_METHOD) -> ^SSL_CTX {
+	if OpenSSL_version_num() < 0x30000000 {
+		panic_contextless( "openssl version mismatch: bindings require OpenSSL 3.0+, but linked against an older version")
+	}
+	return _SSL_CTX_new(meth)
 }
 
 // Inline wrappers for OpenSSL's standard C control macros.
