@@ -310,17 +310,6 @@ jobs:
         if: matrix.arch == 'amd64'
         shell: bash
         run: sh ci/lfs_pull.sh "vendor/lua/*/windows/*,vendor/OpenEXRCore/*.lib,vendor/sdl2/,vendor/sdl3/"
-      - name: Install OpenSSL (Windows amd64)
-        if: matrix.arch == 'amd64'
-        shell: pwsh
-        run: |
-          choco install openssl --no-progress
-          $root = @("C:\Program Files\OpenSSL", "C:\Program Files\OpenSSL-Win64") | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $root) { throw "Could not locate OpenSSL install directory" }
-          "$root\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          $libDir = @("$root\lib\VC\x64\MD", "$root\lib") | Where-Object { Test-Path (Join-Path $_ "libssl.lib") } | Select-Object -First 1
-          if (-not $libDir) { throw "Could not locate libssl.lib under $root" }
-          "OPENSSL_LIB_DIR=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: build Odin
         shell: cmd
         run: |
@@ -413,7 +402,7 @@ jobs:
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          set LIB=%OPENSSL_LIB_DIR%;%LIB%
+          set LIB=C:\Program Files\OpenSSL\lib\VC\x64\MD;%LIB%
           copy vendor\lua\5.4\windows\*.dll .
           odin test tests/vendor -all-packages -vet -vet-tabs -strict-style -vet-style -warnings-as-errors -disallow-do -define:ODIN_TEST_FANCY=false -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true %ODIN_ASAN%
       - name: Vendor Lua 5.5 tests
