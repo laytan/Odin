@@ -4,8 +4,9 @@
 //
 // `core_tls_provider` is included out of the box and backed by `core:crypto/tls`.
 // It delivers callbacks asynchronously via `nbio.next_tick_poly`, though its underlying
-// `core:crypto/tls` syscalls remain blocking for now. Custom TLS backends 
-// can be plugged in by implementing `Provider_VTable`.
+// `core:crypto/tls` syscalls remain blocking for now. On Windows, `schannel_provider`
+// provides fully non-blocking TLS 1.2/1.3 backed by SSPI/SChannel over `nbio`.
+// Custom TLS backends can be plugged in by implementing `Provider_VTable`.
 //
 // Ownership, Concurrency, and Event-Loop Contract:
 // - A `Provider` is safe to share concurrently across threads and connections once
