@@ -6,7 +6,6 @@ import "base:runtime"
 import "core:crypto"
 import "core:encoding/endian"
 import "core:io"
-import "core:net"
 
 // Everyone is doomed to re-implement `mbuf`/`sk_buf` in one form or
 // another, and we are no different.
@@ -243,71 +242,6 @@ buffer_write_opaque_u16s :: proc(buf: ^Buffer, d: []u16, $LEN_BYTES: int) -> io.
 	}
 
 	return nil
-}
-
-@(require_results)
-buffer_write_recv :: proc(buf: ^Buffer, sock: net.TCP_Socket, n: int) -> (err: Error) {
-	if n == 0 {
-		return
-	}
-	buffer_check_write(buf, n) or_return
-
-	for i := 0; i < n; {
-		n_read, recv_err := net.recv_tcp(sock, buf.b[buf.off+i:buf.off+n])
-		if recv_err == .Interrupted {
-			continue
-		}
-		if recv_err != nil {
-			buf.off += i
-			return recv_err
-		}
-		if n_read == 0 {
-			buf.off += i
-			// If the peer gracefully closes the socket, this will
-			// return `(0, nil)`.  Convert it to an error.
-			//
-			// Note: At the `net.TCP_Socket` level, a graceful
-			// close is not an error condition.
-			//
-			// At the TLS wire protocol level this is always erronous
-			// as this routine is called to:
-			// - Read the raw record header (RFC 9846 6.1. mandates
-			//   sending a `close_notify` alert).
-			// - Read the record payload (truncated record)
-			return net.TCP_Recv_Error.Connection_Closed
-		}
-		i += n_read
-	}
-	buf.off += n
-
-	return
-}
-
-@(require_results)
-buffer_pullup :: proc(buf, src: ^Buffer) -> Error {
-	return buffer_write_bytes(buf, buffer_unread_bytes(src))
-}
-
-@(require_results)
-buffer_send :: proc(buf: ^Buffer, sock: net.TCP_Socket) -> (err: Error) {
-	b := buffer_bytes(buf)
-	n := len(b)
-
-	if n == 0 {
-		return nil
-	}
-
-	for i := 0; i < n; {
-		n_sent, send_err := net.send_tcp(sock, b[i:])
-		if send_err == .Interrupted {
-			continue
-		}
-		if send_err != nil {
-			return send_err
-		}
-		i += n_sent
-	}
-	return
 }
 
 @(require_results)
