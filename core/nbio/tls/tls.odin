@@ -9,6 +9,7 @@ import "core:nbio"
 import "core:net"
 import "core:strings"
 import "core:time"
+import "core:unicode/utf8"
 
 TLS_DEBUG :: #config(TLS_DEBUG, false)
 
@@ -260,6 +261,60 @@ alpn_protocol :: proc(conn: ^Connection) -> string {
 
 // --- Shared internal helpers for providers ---
 
+_Conn_Phase :: enum u8 {
+	Init,          // Initialized; handshake not yet started.
+	Handshaking,   // Initial TLS handshake in progress.
+	Open,          // Handshake complete; full-duplex RX/TX allowed.
+	Renegotiating, // Post-handshake renegotiation / TLS 1.3 key update (e.g. SChannel).
+	Closing,       // Graceful shutdown in flight (or draining canceled TX).
+	Closed,        // Socket closed; no further I/O.
+}
+
+_Op_State :: enum u8 {
+	Idle,
+	Active,
+	Done,
+}
+
+_Callback_Slot :: struct {
+	state:    _Op_State,
+	deadline: time.Time,
+	cb:       Callback,
+	ud:       rawptr,
+	err:      Error,
+}
+
+_IO_Slot :: struct {
+	state:    _Op_State,
+	deadline: time.Time,
+	cb:       IO_Callback,
+	ud:       rawptr,
+	n:        int,
+	err:      Error,
+}
+
+// Validates a client TLS target hostname or IP literal.
+// Returns `addr != nil` when `hostname` is an IPv4 or IPv6 literal.
+_validate_client_hostname :: proc(hostname: string) -> (addr: net.Address, ok: bool) {
+	if len(hostname) == 0 || !utf8.valid_string(hostname) {
+		return nil, false
+	}
+	if strings.index_byte(hostname, 0) >= 0 || strings.index_byte(hostname, '[') >= 0 || strings.index_byte(hostname, ']') >= 0 {
+		return nil, false
+	}
+	if strings.index_byte(hostname, ':') >= 0 {
+		if ip6, ok6 := net.parse_ip6_address(hostname); ok6 {
+			return ip6, true
+		}
+		// Reject unbracketed `host:port` strings (including `127.0.0.1:443`).
+		return nil, false
+	}
+	if ip4, ok4 := net.parse_ip4_address(hostname); ok4 {
+		return ip4, true
+	}
+	return nil, true
+}
+
 // Inline scatter/gather descriptor copy (3 inline slots, matching `core:nbio`'s `Bufs(3)`).
 _BUF_LIST_INLINE :: 3
 
@@ -311,14 +366,24 @@ _close_socket :: proc(sock: nbio.TCP_Socket) {
 	}
 }
 
-_apply_socket_timeout :: proc(sock: net.TCP_Socket, opt: net.Socket_Option, timeout: time.Duration) {
-	if timeout > 0 {
-		// Windows SO_RCVTIMEO/SO_SNDTIMEO uses millisecond precision where 0 means infinite.
-		effective := timeout < time.Millisecond ? time.Millisecond : timeout
-		_ = net.set_option(sock, opt, effective)
-	} else {
-		_ = net.set_option(sock, opt, time.Duration(0))
+_map_nbio_send_err :: proc(err: nbio.Send_Error, is_hs: bool) -> Error {
+	#partial switch e in err {
+	case net.TCP_Send_Error:
+		if e == .Timeout           { return is_hs ? TLS_Error.Handshake_Timeout : TLS_Error.Timeout }
+		if e == .Connection_Closed { return is_hs ? TLS_Error.Handshake_Failed : TLS_Error.Closed }
+		return e
 	}
+	return is_hs ? TLS_Error.Handshake_Failed : TLS_Error.Backend_Error
+}
+
+_map_nbio_recv_err :: proc(err: nbio.Recv_Error, is_hs: bool) -> Error {
+	#partial switch e in err {
+	case net.TCP_Recv_Error:
+		if e == .Timeout           { return is_hs ? TLS_Error.Handshake_Timeout : TLS_Error.Timeout }
+		if e == .Connection_Closed { return is_hs ? TLS_Error.Handshake_Failed : TLS_Error.Closed }
+		return e
+	}
+	return is_hs ? TLS_Error.Handshake_Failed : TLS_Error.Backend_Error
 }
 
 _deadline :: proc(timeout: time.Duration) -> time.Time {

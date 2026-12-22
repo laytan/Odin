@@ -3,14 +3,11 @@
 // interface suitable for both client and future server TLS implementations, together with
 // built-in providers:
 //
-// - `core_tls_provider` (default on all native platforms): backed by Odin's pure-Odin
-//   `core:crypto/tls`. Zero external dependencies; delivers callbacks asynchronously via
-//   `nbio.next_tick_poly`, though its underlying `core:crypto/tls` syscalls remain
-//   blocking for now. Switch to `schannel_provider` (Windows) or
-//   `vendor:openssl.nbio_tls_provider` when fully non-blocking TLS is required (such as
-//   inside `core:http/server` handlers or high-concurrency HTTPS workloads).
-// - `schannel_provider` (Windows only): fully non-blocking TLS backed by Windows' native
-//   SSPI/SChannel stack driven over `nbio.send`/`nbio.recv`.
+// - `core_tls_provider` (default on all native platforms): fully non-blocking TLS 1.3
+//   backed by Odin's pure-Odin `core:crypto/tls` sans-I/O `Engine` driven over
+//   `nbio.send`/`nbio.recv`. Zero external dependencies.
+// - `schannel_provider` (Windows only): fully non-blocking TLS 1.2/1.3 backed by Windows'
+//   native SSPI/SChannel stack driven over `nbio.send`/`nbio.recv`.
 //
 // Custom TLS backends (such as `vendor:openssl`, BearSSL, or WolfSSL) can be plugged in
 // by implementing `Provider_VTable` and passing the resulting `Provider` to callers such
@@ -25,10 +22,8 @@
 //   accessed concurrently from multiple threads. A `Connection` may only be moved/copied
 //   by value while completely idle (no in-flight operations, e.g. `http.connection_detach`).
 // - All providers expect the calling thread to have an acquired `nbio` event loop and
-//   `socket` to be associated with `nbio` (e.g. from `nbio.dial`, `nbio/dns.dial`,
-//   `nbio.accept`, or `nbio.associate_socket`). Non-blocking providers
-//   (`schannel_provider`, `vendor:openssl.nbio_tls_provider`) additionally require
-//   `socket` to remain non-blocking.
+//   `socket` to be non-blocking and associated with `nbio` (e.g. from `nbio.dial`,
+//   `nbio/dns.dial`, `nbio.accept`, or `nbio.associate_socket`).
 // - On success, `connection_init` takes exclusive ownership of `socket`: `close` (and
 //   `connection_destroy` if `close` was not called) closes `conn.socket` and clears it
 //   to `{}`. Callers must not perform raw socket I/O on or close `socket` directly

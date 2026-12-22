@@ -51,10 +51,38 @@ run_provider_lifecycle :: proc(t: ^testing.T, b: Backend) {
 	if !ok { return }
 	defer _destroy_prov(b, &prov, extra)
 
-	// Empty and NUL-containing hostnames are rejected upfront with zero leaks.
+	// Invalid hostnames (empty, NUL, invalid UTF-8, host:port, bracketed IP) are rejected upfront with zero leaks.
 	bad_conn: nbio_tls.Connection
+	bad_utf8 := [2]byte{0xff, 0xfe}
 	testing.expect_value(t, nbio_tls.connection_init(&bad_conn, prov, {}, ""), nbio_tls.Error(nbio_tls.TLS_Error.Invalid_Hostname))
 	testing.expect_value(t, nbio_tls.connection_init(&bad_conn, prov, {}, "bad\x00host"), nbio_tls.Error(nbio_tls.TLS_Error.Invalid_Hostname))
+	testing.expect_value(t, nbio_tls.connection_init(&bad_conn, prov, {}, string(bad_utf8[:])), nbio_tls.Error(nbio_tls.TLS_Error.Invalid_Hostname))
+	testing.expect_value(t, nbio_tls.connection_init(&bad_conn, prov, {}, "127.0.0.1:443"), nbio_tls.Error(nbio_tls.TLS_Error.Invalid_Hostname))
+	testing.expect_value(t, nbio_tls.connection_init(&bad_conn, prov, {}, "example.com:443"), nbio_tls.Error(nbio_tls.TLS_Error.Invalid_Hostname))
+	testing.expect_value(t, nbio_tls.connection_init(&bad_conn, prov, {}, "[::1]"), nbio_tls.Error(nbio_tls.TLS_Error.Invalid_Hostname))
+	testing.expect_value(t, nbio_tls.connection_init(&bad_conn, prov, {}, "[::1]:443"), nbio_tls.Error(nbio_tls.TLS_Error.Invalid_Hostname))
+
+	// `handshake` on an empty `{}` socket fails asynchronously with `TLS_Error.Closed`.
+	{
+		empty_conn: nbio_tls.Connection
+		testing.expect_value(t, nbio_tls.connection_init(&empty_conn, prov, {}, "example.com"), nil)
+		defer nbio_tls.destroy(&empty_conn)
+
+		HS_State :: struct {
+			called: bool,
+			err:    nbio_tls.Error,
+		}
+		hs_st: HS_State
+		nbio_tls.handshake(&empty_conn, proc(_: ^nbio_tls.Connection, err: nbio_tls.Error, ud: rawptr) {
+			st := (^HS_State)(ud)
+			st.called = true
+			st.err    = err
+		}, &hs_st)
+		testing.expect(t, !hs_st.called)
+		testing.expect_value(t, nbio.run(), nil)
+		testing.expect(t, hs_st.called)
+		testing.expect_value(t, hs_st.err, nbio_tls.Error(nbio_tls.TLS_Error.Closed))
+	}
 
 	conn: nbio_tls.Connection
 	testing.expect_value(t, nbio_tls.connection_init(&conn, prov, {}, "example.com"), nil)

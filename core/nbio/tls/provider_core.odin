@@ -20,7 +20,7 @@ Configuration for Odin's built-in `core:crypto/tls` provider.
 Core_TLS_Config :: struct {
 	// Trusted root certificate store; nil uses the OS certificate store automatically.
 	cert_store:           ^cert_store.Store,
-	// Optional ALPN protocols advertised during handshake (e.g. {.HTTP_1_1}).
+	// Optional ALPN protocols advertised during handshake (e.g. {.Http_1_1}).
 	alpn_protocols:       []crypto_tls.Alpn_Protocols,
 	// Debugging / local self-signed servers only — disables certificate verification!
 	unsafe_skip_verify:   bool,
@@ -36,37 +36,15 @@ _Core_Provider_Ctx :: struct {
 	unsafe_secret_logger: ^os.File,
 }
 
-_Core_Ctrl_Slot :: struct {
-	op_conn: ^Connection,
-	cb:      Callback,
-	ud:      rawptr,
-	err:     Error,
-}
-
-_Core_IO_Slot :: struct {
-	op_conn: ^Connection,
-	cb:      IO_Callback,
-	ud:      rawptr,
-	n:       int,
-	err:     Error,
-}
-
-_Core_Conn_State :: struct {
-	sock:       crypto_tls.Socket,
-	socket:     nbio.TCP_Socket,
-	allocator:  runtime.Allocator,
-	hostname:   string,
-	handshaked: bool,
-	destroyed:  bool,
-	in_cb:      bool,
-	defer_op:   ^nbio.Operation,
-	ctrl:       _Core_Ctrl_Slot,
-	rx:         _Core_IO_Slot,
-	tx:         _Core_IO_Slot,
+_Core_Conn :: struct {
+	using transport: Buffered_Conn,
+	ctx:             ^_Core_Provider_Ctx,
+	tls:             crypto_tls.Engine,
+	hostname:        string,
 }
 
 /*
-Creates a TLS `Provider` backed by Odin's pure-Odin `core:crypto/tls` (TLS 1.3).
+Creates a fully non-blocking TLS 1.3 `Provider` backed by Odin's pure-Odin `core:crypto/tls`.
 Destroy with `destroy(&p)` (or `provider_destroy(&p)`).
 */
 @(require_results)
@@ -105,8 +83,8 @@ _CORE_TLS_VTABLE := Provider_VTable{
 	send               = _core_send,
 	recv               = _core_recv,
 	close              = _core_close,
-	cancel             = _core_cancel,
-	sendfile           = _core_sendfile,
+	cancel             = buffered_cancel,
+	sendfile           = buffered_sendfile,
 	alpn_protocol      = _core_alpn_protocol,
 }
 
@@ -117,311 +95,242 @@ _core_provider_destroy :: proc(ctx_raw: rawptr) {
 	free(ctx, ctx.allocator)
 }
 
-// Blocking `core:crypto/tls` syscalls freeze `nbio.now()` for the duration of the call,
-// so deadlines must use wall-clock `time.now()`. Switch to `nbio.now()` once
-// `core:crypto/tls` becomes non-blocking.
-_core_deadline :: proc(timeout: time.Duration) -> time.Time {
-	return timeout > 0 ? time.time_add(time.now(), timeout) : {}
-}
-
-_core_remaining_timeout :: proc(deadline: time.Time) -> (rem: time.Duration, expired: bool) {
-	if deadline == {} {
-		return nbio.NO_TIMEOUT, false
-	}
-	rem = time.diff(time.now(), deadline)
-	if rem <= 0 {
-		return 0, true
-	}
-	return rem, false
-}
-
-_core_free_state :: proc(state: ^_Core_Conn_State) {
-	alloc := state.allocator
-	delete(state.hostname, alloc)
-	free(state, alloc)
-}
-
-_core_close_socket :: proc(state: ^_Core_Conn_State, conn: ^Connection = nil, close_timeout: time.Duration = DEFAULT_CLOSE_TIMEOUT) {
-	if state.socket != {} {
-		if state.handshaked {
-			wait_dur := close_timeout > 0 ? close_timeout : DEFAULT_CLOSE_TIMEOUT
-			crypto_tls.close(&state.sock, wait_dur)
-			state.handshaked = false
-		} else {
-			_close_socket(state.socket)
-		}
-		state.socket = {}
-	}
-	if conn != nil {
-		conn.socket = {}
-	}
-}
-
-_core_arm_defer :: proc(state: ^_Core_Conn_State) {
-	if state.defer_op == nil && !state.destroyed {
-		state.defer_op = nbio.next_tick_poly(state, _core_on_defer)
-	}
-}
-
-_core_on_defer :: proc(_: ^nbio.Operation, state: ^_Core_Conn_State) {
-	state.defer_op = nil
-	if state.destroyed { return }
-
-	state.in_cb = true
-	defer {
-		state.in_cb = false
-		if state.destroyed {
-			_core_free_state(state)
-		}
-	}
-
-	if state.ctrl.cb != nil {
-		slot := state.ctrl
-		state.ctrl = {}
-		slot.cb(slot.op_conn, slot.err, slot.ud)
-	}
-	if !state.destroyed && state.rx.cb != nil {
-		slot := state.rx
-		state.rx = {}
-		slot.cb(slot.op_conn, slot.n, slot.err, slot.ud)
-	}
-	if !state.destroyed && state.tx.cb != nil {
-		slot := state.tx
-		state.tx = {}
-		slot.cb(slot.op_conn, slot.n, slot.err, slot.ud)
-	}
-}
-
-_core_queue_ctrl :: proc(state: ^_Core_Conn_State, conn: ^Connection, cb: Callback, ud: rawptr, err: Error) {
-	if cb == nil { return }
-	state.ctrl = {op_conn = conn, cb = cb, ud = ud, err = err}
-	_core_arm_defer(state)
-}
-
-_core_queue_io :: proc(state: ^_Core_Conn_State, slot: ^_Core_IO_Slot, conn: ^Connection, cb: IO_Callback, ud: rawptr, n: int, err: Error) {
-	if cb == nil { return }
-	slot^ = {op_conn = conn, cb = cb, ud = ud, n = n, err = err}
-	_core_arm_defer(state)
-}
-
 _core_connection_init :: proc(conn: ^Connection, hostname: string) -> Error {
-	if len(hostname) == 0 {
+	if _, ok := _validate_client_hostname(hostname); !ok {
 		return TLS_Error.Invalid_Hostname
 	}
-	state := new(_Core_Conn_State, conn.allocator) or_return
+	s := new(_Core_Conn, conn.allocator) or_return
 	cloned_host, herr := strings.clone(hostname, conn.allocator)
 	if herr != nil {
-		free(state, conn.allocator)
+		free(s, conn.allocator)
 		return herr
 	}
-	// `core:crypto/tls` switches `conn.socket` to blocking mode and drives it from
-	// dedicated worker threads; disassociate from `nbio` (critical on Linux `epoll`)
-	// immediately upon taking ownership.
-	if conn.socket != {} && nbio.backend() != .None {
-		nbio.disassociate_socket(conn.socket)
-	}
-	state.socket    = conn.socket
-	state.allocator = conn.allocator
-	state.hostname  = cloned_host
-	conn.handle     = state
+	s.ctx      = (^_Core_Provider_Ctx)(conn.provider.ctx)
+	s.hostname = cloned_host
+	buffered_init(&s.transport, conn, _core_on_send, _core_on_recv, _core_on_defer)
 	return nil
 }
 
-_core_connection_destroy :: proc(conn: ^Connection) {
-	if conn.handle == nil { return }
-	state := (^_Core_Conn_State)(conn.handle)
-	conn.handle = nil
-	state.destroyed = true
-
-	if state.defer_op != nil {
-		nbio.remove(state.defer_op)
-		state.defer_op = nil
-	}
-	state.ctrl, state.rx, state.tx = {}, {}, {}
-	_core_close_socket(state, conn)
-	if !state.in_cb {
-		_core_free_state(state)
-	}
+_core_free :: proc(t: ^Buffered_Conn) {
+	s     := (^_Core_Conn)(t)
+	alloc := buffered_allocator(t)
+	crypto_tls.engine_destroy(&s.tls)
+	delete(s.hostname, alloc)
+	free(s, alloc)
 }
 
-_core_cancel :: proc(conn: ^Connection) {
-	if conn == nil || conn.handle == nil { return }
-	state := (^_Core_Conn_State)(conn.handle)
-	if state.defer_op == nil { return }
-	if state.ctrl.cb != nil { state.ctrl.err = TLS_Error.Canceled }
-	if state.rx.cb   != nil { state.rx.err   = TLS_Error.Canceled }
-	if state.tx.cb   != nil { state.tx.err   = TLS_Error.Canceled }
+_core_connection_destroy :: proc(conn: ^Connection) {
+	if t, should_free := buffered_destroy(conn); should_free {
+		_core_free(t)
+	}
 }
 
 _core_handshake :: proc(conn: ^Connection, cb: Callback, user_data: rawptr, timeout: time.Duration) {
-	if conn.handle == nil || conn.socket == {} {
-		if conn.handle != nil {
-			_core_queue_ctrl((^_Core_Conn_State)(conn.handle), conn, cb, user_data, TLS_Error.Closed)
-		} else if cb != nil {
-			cb(conn, TLS_Error.Closed, user_data)
+	if t, ok := buffered_start_handshake(conn, cb, user_data, timeout); ok {
+		s := (^_Core_Conn)(t)
+		init_err := crypto_tls.engine_init_client(
+			&s.tls,
+			{
+				host_name            = s.hostname,
+				store                = s.ctx.cert_store,
+				alpn_protocols       = s.ctx.alpn_protocols,
+				unsafe_skip_verify   = s.ctx.unsafe_skip_verify,
+				unsafe_secret_logger = s.ctx.unsafe_secret_logger,
+			},
+			buffered_allocator(t),
+		)
+		if init_err != nil {
+			buffered_after_handshake(t, .Error, 0, 0, _map_crypto_tls_error(init_err, is_handshake = true), 0, defer_cb = true)
+			return
 		}
-		return
+		_core_drive(t, {.Handshake}, defer_cb = true)
 	}
-	ctx   := (^_Core_Provider_Ctx)(conn.provider.ctx)
-	state := (^_Core_Conn_State)(conn.handle)
-	assert(!state.handshaked, "duplicate handshake on same TLS connection")
-
-	deadline := _core_deadline(timeout)
-	rem, expired := _core_remaining_timeout(deadline)
-	if expired {
-		_core_queue_ctrl(state, conn, cb, user_data, TLS_Error.Handshake_Timeout)
-		return
-	}
-
-	_apply_socket_timeout(state.socket, .Receive_Timeout, rem)
-	_apply_socket_timeout(state.socket, .Send_Timeout, rem)
-
-	cerr := crypto_tls.client_handshake(
-		socket               = &state.sock,
-		net_socket           = state.socket,
-		host_name            = state.hostname,
-		store                = ctx.cert_store,
-		alpn_protocols       = ctx.alpn_protocols,
-		unsafe_skip_verify   = ctx.unsafe_skip_verify,
-		unsafe_secret_logger = ctx.unsafe_secret_logger,
-		allocator            = state.allocator,
-	)
-
-	if cerr != nil {
-		err := _map_crypto_tls_error(cerr, is_handshake = true, has_timeout = deadline != {})
-		_core_queue_ctrl(state, conn, cb, user_data, err)
-		return
-	}
-
-	state.handshaked = true
-	_core_queue_ctrl(state, conn, cb, user_data, nil)
 }
 
 _core_send :: proc(conn: ^Connection, bufs: [][]byte, cb: IO_Callback, user_data: rawptr, timeout: time.Duration) {
-	if conn.handle == nil || conn.socket == {} {
-		if conn.handle != nil {
-			state := (^_Core_Conn_State)(conn.handle)
-			_core_queue_io(state, &state.tx, conn, cb, user_data, 0, TLS_Error.Closed)
-		} else if cb != nil {
-			cb(conn, 0, TLS_Error.Closed, user_data)
-		}
-		return
+	if t, ok := buffered_start_send(conn, bufs, cb, user_data, timeout); ok {
+		_core_drive(t, {.TX}, defer_cb = true)
 	}
-	state := (^_Core_Conn_State)(conn.handle)
-	if !state.handshaked {
-		_core_queue_io(state, &state.tx, conn, cb, user_data, 0, TLS_Error.Closed)
-		return
-	}
-
-	deadline := _core_deadline(timeout)
-
-	total_sent := 0
-	for buf in bufs {
-		if len(buf) == 0 { continue }
-		rem, expired := _core_remaining_timeout(deadline)
-		if expired {
-			_core_queue_io(state, &state.tx, conn, cb, user_data, total_sent, TLS_Error.Timeout)
-			return
-		}
-		_apply_socket_timeout(state.socket, .Send_Timeout, rem)
-
-		n, cerr := crypto_tls.send(&state.sock, buf)
-		total_sent += n
-		if cerr != nil {
-			_core_queue_io(state, &state.tx, conn, cb, user_data, total_sent, _map_crypto_tls_error(cerr, has_timeout = deadline != {}))
-			return
-		}
-	}
-
-	_core_queue_io(state, &state.tx, conn, cb, user_data, total_sent, nil)
-}
-
-_core_sendfile :: proc(conn: ^Connection, _: nbio.Handle, _, _: int, cb: IO_Callback, user_data: rawptr, _: time.Duration) {
-	if conn.handle == nil {
-		if cb != nil { cb(conn, 0, TLS_Error.Closed, user_data) }
-		return
-	}
-	state := (^_Core_Conn_State)(conn.handle)
-	_core_queue_io(state, &state.tx, conn, cb, user_data, 0, TLS_Error.Unsupported)
 }
 
 _core_recv :: proc(conn: ^Connection, buf: []byte, cb: IO_Callback, user_data: rawptr, timeout: time.Duration) {
-	if conn.handle == nil || conn.socket == {} {
-		if conn.handle != nil {
-			state := (^_Core_Conn_State)(conn.handle)
-			_core_queue_io(state, &state.rx, conn, cb, user_data, 0, TLS_Error.Closed)
-		} else if cb != nil {
-			cb(conn, 0, TLS_Error.Closed, user_data)
-		}
-		return
+	if t, ok := buffered_start_recv(conn, buf, cb, user_data, timeout); ok {
+		_core_drive(t, {.RX}, defer_cb = true)
 	}
-	state := (^_Core_Conn_State)(conn.handle)
-	if !state.handshaked {
-		_core_queue_io(state, &state.rx, conn, cb, user_data, 0, TLS_Error.Closed)
-		return
-	}
-	if len(buf) == 0 {
-		_core_queue_io(state, &state.rx, conn, cb, user_data, 0, nil)
-		return
-	}
+}
 
-	deadline := _core_deadline(timeout)
-	rem, expired := _core_remaining_timeout(deadline)
-	if expired {
-		_core_queue_io(state, &state.rx, conn, cb, user_data, 0, TLS_Error.Timeout)
-		return
+_core_close :: proc(conn: ^Connection, cb: Callback, user_data: rawptr, timeout: time.Duration) {
+	if t, wait_dur, need_notify := buffered_start_close(conn, cb, user_data, timeout); need_notify {
+		wire_len, cerr := _core_engine_close_notify((^_Core_Conn)(t), &t.outgoing)
+		buffered_after_close(t, wire_len, cerr, wait_dur)
 	}
-
-	_apply_socket_timeout(state.socket, .Receive_Timeout, rem)
-
-	n, cerr := crypto_tls.recv(&state.sock, buf)
-	if cerr != nil {
-		_core_queue_io(state, &state.rx, conn, cb, user_data, n, _map_crypto_tls_error(cerr, has_timeout = deadline != {}))
-		return
-	}
-
-	_core_queue_io(state, &state.rx, conn, cb, user_data, n, nil)
 }
 
 _core_alpn_protocol :: proc(conn: ^Connection) -> string {
 	if conn.handle == nil { return "" }
-	state := (^_Core_Conn_State)(conn.handle)
-	if !state.handshaked { return "" }
-	return crypto_tls.alpn_protocol_string(state.sock.alpn_protocol)
+	s := (^_Core_Conn)(conn.handle)
+	if !buffered_is_handshaked(&s.transport) { return "" }
+	return crypto_tls.alpn_protocol_string(s.tls.alpn_protocol)
 }
 
-_core_close :: proc(conn: ^Connection, cb: Callback, user_data: rawptr, timeout: time.Duration) {
-	if conn.handle == nil {
-		if cb != nil { cb(conn, nil, user_data) }
-		return
+_core_on_send :: proc(op: ^nbio.Operation, t: ^Buffered_Conn) {
+	if actions := buffered_on_send(op, t); actions != {} {
+		_core_drive(t, actions, defer_cb = false)
 	}
-	state := (^_Core_Conn_State)(conn.handle)
-	_core_close_socket(state, conn, timeout)
-	_core_queue_ctrl(state, conn, cb, user_data, nil)
+	if buffered_unpin(t) { _core_free(t) }
 }
 
-_map_crypto_tls_error :: proc(err: crypto_tls.Error, is_handshake := false, has_timeout := false) -> Error {
+_core_on_recv :: proc(op: ^nbio.Operation, t: ^Buffered_Conn) {
+	if actions := buffered_on_recv(op, t); actions != {} {
+		_core_drive(t, actions, defer_cb = false)
+	}
+	if buffered_unpin(t) { _core_free(t) }
+}
+
+_core_on_defer :: proc(op: ^nbio.Operation, t: ^Buffered_Conn) {
+	if buffered_on_defer(op, t) { _core_free(t) }
+}
+
+_core_drive :: proc(t: ^Buffered_Conn, actions: Buffered_Actions, defer_cb: bool) {
+	s := (^_Core_Conn)(t)
+	pending := actions
+	if .Handshake in pending {
+		if incoming, outgoing, _, rem, ok := buffered_prep_handshake(t, defer_cb); ok {
+			st, consumed, produced, herr := _core_engine_handshake(s, incoming, outgoing)
+			pending += buffered_after_handshake(t, st, consumed, produced, herr, rem, defer_cb)
+		}
+	}
+	if .RX in pending {
+		if incoming, rem, ok := buffered_prep_rx(t, defer_cb); ok {
+			st, consumed, plain, derr := _core_engine_decrypt(s, incoming)
+			pending += buffered_after_rx(t, st, consumed, plain, derr, rem, defer_cb)
+		}
+	}
+	if .TX in pending {
+		if src, outgoing, rem, extra, ok := buffered_prep_tx(t, defer_cb); ok {
+			plain_n, wire_n, eerr := _core_engine_encrypt(s, outgoing, src)
+			buffered_after_tx(t, plain_n, wire_n, eerr, rem, defer_cb)
+		} else {
+			pending += extra
+		}
+	}
+	if .Flush_Ctrl in pending && buffered_can_flush_ctrl(t) {
+		wire_len, timeout := _core_engine_flush_tx_ctrl(s, &t.outgoing)
+		buffered_submit_ctrl(t, wire_len, timeout)
+	}
+}
+
+// --- Sans-I/O `core:crypto/tls` engine operations ---
+
+_core_engine_handshake :: proc(
+	s:        ^_Core_Conn,
+	incoming: []byte,
+	outgoing: ^[dynamic]byte,
+) -> (
+	status:   Buffered_Handshake_Status,
+	consumed: int,
+	produced: int,
+	err:      Error,
+) {
+	if rerr := non_zero_resize(outgoing, crypto_tls.ENGINE_MAX_HANDSHAKE_OUT_SIZE); rerr != nil {
+		return .Error, 0, 0, rerr
+	}
+
+	st, c, p, herr := crypto_tls.engine_handshake(&s.tls, incoming, outgoing[:])
+	switch st {
+	case .Ok:         return .Ok, c, p, nil
+	case .Want_Write: return .Want_Write, c, p, nil
+	case .Want_Read:  return .Want_Read, c, 0, nil
+	case .Error:      return .Error, c, p, _map_crypto_tls_error(herr, is_handshake = true)
+	}
+	unreachable()
+}
+
+_core_engine_encrypt :: proc(
+	s:        ^_Core_Conn,
+	outgoing: ^[dynamic]byte,
+	plain:    []byte,
+) -> (
+	plain_consumed: int,
+	wire_len:       int,
+	err:            Error,
+) {
+	if rerr := non_zero_resize(outgoing, crypto_tls.ENGINE_MAX_ENCRYPT_OUT_SIZE); rerr != nil {
+		return 0, 0, rerr
+	}
+	p, w, eerr := crypto_tls.engine_encrypt(&s.tls, outgoing[:], plain)
+	if eerr != nil {
+		return 0, 0, _map_crypto_tls_error(eerr)
+	}
+	return p, w, nil
+}
+
+_core_engine_decrypt :: proc(
+	s:        ^_Core_Conn,
+	incoming: []byte,
+) -> (
+	status:   Buffered_Decrypt_Status,
+	consumed: int,
+	plain:    []byte,
+	err:      Error,
+) {
+	st, c, p, derr := crypto_tls.engine_decrypt(&s.tls, incoming)
+	switch st {
+	case .Ok:        return .Ok, c, p, nil
+	case .Want_Read: return .Want_Read, c, nil, nil
+	case .Want_Write:
+		unreachable()
+	case .Error:
+		if derr == crypto_tls.Protocol_Error.Close_Notify {
+			return .Close_Notify, c, nil, nil
+		}
+		return .Error, c, nil, _map_crypto_tls_error(derr)
+	}
+	unreachable()
+}
+
+_core_engine_close_notify :: proc(s: ^_Core_Conn, outgoing: ^[dynamic]byte) -> (wire_len: int, err: Error) {
+	non_zero_resize(outgoing, crypto_tls.ENGINE_MAX_CONTROL_RECORD_SIZE) or_return
+	w, cerr := crypto_tls.engine_close_notify(&s.tls, outgoing[:])
+	if cerr != nil {
+		return 0, _map_crypto_tls_error(cerr)
+	}
+	return w, nil
+}
+
+_core_engine_flush_tx_ctrl :: proc(s: ^_Core_Conn, outgoing: ^[dynamic]byte) -> (wire_len: int, timeout: time.Duration) {
+	if !crypto_tls.engine_needs_tx_flush(&s.tls) {
+		return 0, 0
+	}
+	if non_zero_resize(outgoing, crypto_tls.ENGINE_MAX_CONTROL_RECORD_SIZE) != nil {
+		return 0, 0
+	}
+	_, n, err := crypto_tls.engine_encrypt(&s.tls, outgoing[:], nil)
+	if err != nil || n <= 0 {
+		return 0, 0
+	}
+	timeout = 5 * time.Second
+	if .Fatal in s.flags {
+		timeout = DEFAULT_CLOSE_TIMEOUT
+	} else if s.tx.state == .Active && s.tx.deadline != {} {
+		rem, expired := _remaining_timeout(s.tx.deadline)
+		timeout = expired ? time.Millisecond : rem
+	}
+	return n, timeout
+}
+
+// --- Error mapping ---
+
+_map_crypto_tls_error :: proc(err: crypto_tls.Error, is_handshake := false) -> Error {
 	if err == nil { return nil }
 	_debugf("[nbio/tls:core] raw error (handshake=%v): %v", is_handshake, err)
 	switch e in err {
 	case runtime.Allocator_Error:
 		return e
 	case net.TCP_Send_Error:
-		if e == .Timeout || (e == .Would_Block && has_timeout) {
-			return is_handshake ? TLS_Error.Handshake_Timeout : TLS_Error.Timeout
-		}
-		if e == .Connection_Closed {
-			return is_handshake ? TLS_Error.Handshake_Failed : TLS_Error.Closed
-		}
-		return e
+		return _map_nbio_send_err(e, is_handshake)
 	case net.TCP_Recv_Error:
-		if e == .Timeout || (e == .Would_Block && has_timeout) {
-			return is_handshake ? TLS_Error.Handshake_Timeout : TLS_Error.Timeout
-		}
-		if e == .Connection_Closed {
-			return is_handshake ? TLS_Error.Handshake_Failed : TLS_Error.Closed
-		}
-		return e
+		return _map_nbio_recv_err(e, is_handshake)
 	case io.Error:
 		if e == .Closed || e == .EOF || e == .Unexpected_EOF {
 			return is_handshake ? TLS_Error.Handshake_Failed : TLS_Error.Closed

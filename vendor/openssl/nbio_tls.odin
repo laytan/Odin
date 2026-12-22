@@ -27,36 +27,12 @@ Provider_Config :: struct {
 	unsafe_skip_verify: bool,
 }
 
-_Ctrl_State    :: enum u8 { Idle, Handshake, Close, Done }
-_Op_State      :: enum u8 { Idle, Active, Done }
-_OpenSSL_Flag  :: enum u8 { Handshaked, TX_Pending, TX_Corrupted, Fatal_Error }
+_OpenSSL_Flag  :: enum u8 { Handshaked, Destroyed, In_Callback, TX_Corrupted, Fatal }
 _OpenSSL_Flags :: bit_set[_OpenSSL_Flag; u8]
-
-_Ctrl_Op :: struct {
-	state:    _Ctrl_State,
-	want:     nbio.Poll_Events,
-	deadline: time.Time,
-	op_conn:  ^nbio_tls.Connection,
-	cb:       nbio_tls.Callback,
-	ud:       rawptr,
-	err:      nbio_tls.Error,
-}
-
-_IO_Op :: struct {
-	state:    _Op_State,
-	want:     nbio.Poll_Events,
-	deadline: time.Time,
-	op_conn:  ^nbio_tls.Connection,
-	cb:       nbio_tls.IO_Callback,
-	ud:       rawptr,
-	n:        int,
-	err:      nbio_tls.Error,
-}
 
 _Tx_Send :: struct {
 	bufs:    nbio_tls._Buf_List,
 	buf_idx: int,
-	buf_off: int,
 }
 
 _Tx_Sendfile :: struct {
@@ -73,28 +49,28 @@ _OpenSSL_Provider_Ctx :: struct {
 }
 
 _OpenSSL_Conn_State :: struct {
-	socket:      nbio.TCP_Socket,
-	allocator:   runtime.Allocator,
-	ssl:         ^SSL,
-	flags:       _OpenSSL_Flags,
-	destroyed:   bool,
-	in_cb:       bool,
-	poll_op:     ^nbio.Operation, // Events & deadline live on `poll_op.poll`.
-	defer_op:    ^nbio.Operation, // Non-reentrant delivery for `.Done` slots.
+	conn:      ^nbio_tls.Connection,
+	socket:    nbio.TCP_Socket,
+	allocator: runtime.Allocator,
+	ssl:       ^SSL,
 
-	// Preserved handshake completion if `close` is called while handshake is in flight or `.Done`.
-	canceled_hs: struct {
-		op_conn: ^nbio_tls.Connection,
-		cb:      nbio_tls.Callback,
-		ud:      rawptr,
-		err:     nbio_tls.Error,
-	},
+	phase:     nbio_tls._Conn_Phase,
+	flags:     _OpenSSL_Flags,
 
-	ctrl:        _Ctrl_Op,
-	rx:          _IO_Op,
-	rx_buf:      []byte,
-	tx:          _IO_Op,
-	tx_data:     union { _Tx_Send, _Tx_Sendfile },
+	poll_op:   ^nbio.Operation, // Events & deadline live on `poll_op.poll`.
+	defer_op:  ^nbio.Operation, // Non-reentrant delivery for `.Done` slots.
+	ctrl_want: nbio.Poll_Events,
+	rx_want:   nbio.Poll_Events,
+	tx_want:   nbio.Poll_Events,
+
+	hs:        nbio_tls._Callback_Slot,
+	close_op:  nbio_tls._Callback_Slot,
+
+	rx:        nbio_tls._IO_Slot,
+	rx_buf:    []byte,
+
+	tx:        nbio_tls._IO_Slot,
+	tx_data:   union { _Tx_Send, _Tx_Sendfile },
 }
 
 @(require_results)
@@ -206,26 +182,13 @@ _openssl_provider_destroy :: proc(ctx_raw: rawptr) {
 }
 
 _openssl_connection_init :: proc(conn: ^nbio_tls.Connection, hostname: string) -> (err: nbio_tls.Error) {
-	if len(hostname) == 0 || strings.index_byte(hostname, '[') >= 0 || strings.index_byte(hostname, ']') >= 0 {
+	addr, host_ok := nbio_tls._validate_client_hostname(hostname)
+	if !host_ok {
 		return nbio_tls.TLS_Error.Invalid_Hostname
 	}
 
-	ctx := (^_OpenSSL_Provider_Ctx)(conn.provider.ctx)
-
-	has_colon := strings.index_byte(hostname, ':') >= 0
-	ip4: net.IP4_Address
-	ip6: net.IP6_Address
-	is_ip4, is_ip6: bool
-	if !has_colon && strings.count(hostname, ".") == 3 {
-		ip4, is_ip4 = net.parse_ip4_address(hostname)
-	} else if has_colon {
-		ip6, is_ip6 = net.parse_ip6_address(hostname)
-		if !is_ip6 {
-			// Reject unbracketed `host:port` strings.
-			return nbio_tls.TLS_Error.Invalid_Hostname
-		}
-	}
-	is_ip := is_ip4 || is_ip6
+	ctx   := (^_OpenSSL_Provider_Ctx)(conn.provider.ctx)
+	is_ip := addr != nil
 
 	c_host: cstring
 	if !is_ip {
@@ -245,13 +208,14 @@ _openssl_connection_init :: proc(conn: ^nbio_tls.Connection, hostname: string) -
 		param := SSL_get0_param(ssl)
 		if param == nil { return nbio_tls.TLS_Error.Backend_Error }
 		ok: c.int
-		if is_ip4 {
-			ip4_bytes := ([4]u8)(ip4)
+		switch ip in addr {
+		case net.IP4_Address:
+			ip4_bytes := ([4]u8)(ip)
 			ok = X509_VERIFY_PARAM_set1_ip(param, &ip4_bytes[0], 4)
-		} else if is_ip6 {
-			ip6_bytes := transmute([16]u8)ip6
+		case net.IP6_Address:
+			ip6_bytes := transmute([16]u8)ip
 			ok = X509_VERIFY_PARAM_set1_ip(param, &ip6_bytes[0], 16)
-		} else {
+		case nil:
 			ok = X509_VERIFY_PARAM_set1_host(param, c_host, c.size_t(len(hostname)))
 		}
 		if ok != 1 { return nbio_tls.TLS_Error.Invalid_Hostname }
@@ -261,6 +225,7 @@ _openssl_connection_init :: proc(conn: ^nbio_tls.Connection, hostname: string) -
 	}
 
 	state := new(_OpenSSL_Conn_State, conn.allocator) or_return
+	state.conn      = conn
 	state.socket    = conn.socket
 	state.allocator = conn.allocator
 	state.ssl       = ssl
@@ -288,7 +253,7 @@ _openssl_free_state :: proc(state: ^_OpenSSL_Conn_State) {
 	free(state, alloc)
 }
 
-_openssl_close_socket :: proc(state: ^_OpenSSL_Conn_State, conn: ^nbio_tls.Connection = nil) {
+_openssl_close_socket :: proc(state: ^_OpenSSL_Conn_State) {
 	if state.poll_op != nil {
 		nbio.remove(state.poll_op)
 		state.poll_op = nil
@@ -297,106 +262,123 @@ _openssl_close_socket :: proc(state: ^_OpenSSL_Conn_State, conn: ^nbio_tls.Conne
 		nbio_tls._close_socket(state.socket)
 		state.socket = {}
 	}
-	if conn != nil {
-		conn.socket = {}
+	if state.conn != nil {
+		state.conn.socket = {}
 	}
 }
 
 _openssl_connection_destroy :: proc(conn: ^nbio_tls.Connection) {
 	if conn.handle == nil { return }
 	state := (^_OpenSSL_Conn_State)(conn.handle)
+	state.conn  = conn
 	conn.handle = nil
-	state.destroyed = true
+	state.flags += {.Destroyed}
 
 	if state.defer_op != nil {
 		nbio.remove(state.defer_op)
 		state.defer_op = nil
 	}
-	_openssl_close_socket(state, conn)
+	_openssl_close_socket(state)
 	_openssl_clear_tx_data(state)
-	state.canceled_hs = {}
-	state.ctrl, state.rx, state.tx = {}, {}, {}
+	state.conn = nil
+	state.hs, state.close_op, state.rx, state.tx = {}, {}, {}, {}
 
-	if !state.in_cb { _openssl_free_state(state) }
+	if .In_Callback not_in state.flags { _openssl_free_state(state) }
 }
 
 // --- Non-reentrant completion & single multi-event poll ---
 
 _openssl_arm_defer :: proc(state: ^_OpenSSL_Conn_State) {
-	if state.defer_op == nil && !state.destroyed {
+	if state.defer_op == nil && (.Destroyed not_in state.flags) {
 		state.defer_op = nbio.next_tick_poly(state, _openssl_on_defer)
 	}
 }
 
-_openssl_finish_ctrl :: proc(state: ^_OpenSSL_Conn_State, err: nbio_tls.Error, defer_cb: bool) {
-	if state.ctrl.state == .Close { _openssl_close_socket(state, state.ctrl.op_conn) }
-
-	state.ctrl.want = {}
+_openssl_finish_cb :: proc(state: ^_OpenSSL_Conn_State, slot: ^nbio_tls._Callback_Slot, err: nbio_tls.Error, defer_cb: bool) {
 	if defer_cb {
-		if state.ctrl.cb == nil { state.ctrl = {}; return }
-		state.ctrl.state = .Done
-		state.ctrl.err   = err
+		if slot.cb == nil { slot^ = {}; return }
+		slot.state = .Done
+		slot.err   = err
 		_openssl_arm_defer(state)
 		return
 	}
-	op_conn, cb, ud := state.ctrl.op_conn, state.ctrl.cb, state.ctrl.ud
-	state.ctrl = {}
-	if cb != nil && !state.destroyed { cb(op_conn, err, ud) }
+	cb, ud := slot.cb, slot.ud
+	slot^ = {}
+	if cb != nil && (.Destroyed not_in state.flags) { cb(state.conn, err, ud) }
 }
 
-_openssl_finish_io :: proc(state: ^_OpenSSL_Conn_State, op: ^_IO_Op, is_tx: bool, n: int, err: nbio_tls.Error, defer_cb: bool) {
-	op.want = {}
-	if is_tx { _openssl_clear_tx_data(state) }
+_openssl_finish_io :: proc(state: ^_OpenSSL_Conn_State, slot: ^nbio_tls._IO_Slot, is_tx: bool, n: int, err: nbio_tls.Error, defer_cb: bool) {
+	if is_tx {
+		state.tx_want = {}
+		_openssl_clear_tx_data(state)
+	} else {
+		state.rx_want = {}
+	}
 	if defer_cb {
-		if op.cb == nil { op^ = {}; return }
-		op.state = .Done
-		op.n     = n
-		op.err   = err
+		if slot.cb == nil { slot^ = {}; return }
+		slot.state = .Done
+		slot.n     = n
+		slot.err   = err
 		_openssl_arm_defer(state)
 		return
 	}
-	op_conn, cb, ud := op.op_conn, op.cb, op.ud
-	op^ = {}
-	if cb != nil && !state.destroyed { cb(op_conn, n, err, ud) }
+	cb, ud := slot.cb, slot.ud
+	slot^ = {}
+	if cb != nil && (.Destroyed not_in state.flags) { cb(state.conn, n, err, ud) }
+}
+
+_openssl_finish_handshake :: proc(state: ^_OpenSSL_Conn_State, err: nbio_tls.Error, defer_cb: bool) {
+	state.ctrl_want = {}
+	if err == nil {
+		state.phase  = .Open
+		state.flags += {.Handshaked}
+	} else {
+		state.flags += {.Fatal}
+	}
+	_openssl_finish_cb(state, &state.hs, err, defer_cb)
+}
+
+_openssl_finish_close :: proc(state: ^_OpenSSL_Conn_State, err: nbio_tls.Error, defer_cb: bool) {
+	state.ctrl_want = {}
+	_openssl_close_socket(state)
+	state.phase = .Closed
+	_openssl_finish_cb(state, &state.close_op, err, defer_cb)
 }
 
 _openssl_on_defer :: proc(_: ^nbio.Operation, state: ^_OpenSSL_Conn_State) {
 	state.defer_op = nil
-	if state.destroyed { return }
+	if .Destroyed in state.flags { return }
 
-	state.in_cb = true
+	state.flags += {.In_Callback}
 	defer {
-		state.in_cb = false
-		if state.destroyed { _openssl_free_state(state) }
+		state.flags -= {.In_Callback}
+		if .Destroyed in state.flags { _openssl_free_state(state) }
 	}
 
-	if state.canceled_hs.cb != nil {
-		op_conn, cb, ud, err := state.canceled_hs.op_conn, state.canceled_hs.cb, state.canceled_hs.ud, state.canceled_hs.err
-		state.canceled_hs = {}
-		cb(op_conn, err, ud)
-	}
-	if !state.destroyed && state.ctrl.state == .Done {
-		op_conn, cb, ud, err := state.ctrl.op_conn, state.ctrl.cb, state.ctrl.ud, state.ctrl.err
-		state.ctrl = {}
-		if cb != nil { cb(op_conn, err, ud) }
-	}
-	if !state.destroyed && state.rx.state == .Done { _openssl_finish_io(state, &state.rx, false, state.rx.n, state.rx.err, false) }
-	if !state.destroyed && state.tx.state == .Done { _openssl_finish_io(state, &state.tx, true, state.tx.n, state.tx.err, false) }
+	if state.hs.state == .Done                                          { _openssl_finish_cb(state, &state.hs, state.hs.err, false) }
+	if (.Destroyed not_in state.flags) && state.rx.state       == .Done { _openssl_finish_io(state, &state.rx, false, state.rx.n, state.rx.err, false) }
+	if (.Destroyed not_in state.flags) && state.tx.state       == .Done { _openssl_finish_io(state, &state.tx, true, state.tx.n, state.tx.err, false) }
+	if (.Destroyed not_in state.flags) && state.close_op.state == .Done { _openssl_finish_cb(state, &state.close_op, state.close_op.err, false) }
 }
 
 _openssl_sync_poll :: proc(state: ^_OpenSSL_Conn_State) {
 	needed: nbio.Poll_Events
 	min_dl: time.Time
-	consider :: #force_inline proc(needed: ^nbio.Poll_Events, min_dl: ^time.Time, active: bool, w: nbio.Poll_Events, dl: time.Time) {
-		if !active || w == {} { return }
+	consider :: #force_inline proc(needed: ^nbio.Poll_Events, min_dl: ^time.Time, w: nbio.Poll_Events, dl: time.Time) {
+		if w == {} { return }
 		needed^ += w
 		if dl != {} && (min_dl^ == {} || time.diff(min_dl^, dl) < 0) { min_dl^ = dl }
 	}
 
-	if !state.destroyed && state.socket != {} {
-		consider(&needed, &min_dl, state.ctrl.state == .Handshake || state.ctrl.state == .Close, state.ctrl.want, state.ctrl.deadline)
-		consider(&needed, &min_dl, state.rx.state == .Active, state.rx.want, state.rx.deadline)
-		consider(&needed, &min_dl, state.tx.state == .Active, state.tx.want, state.tx.deadline)
+	if state.socket != {} {
+		switch state.phase {
+		case .Init, .Renegotiating, .Closed:
+		case .Handshaking: consider(&needed, &min_dl, state.ctrl_want, state.hs.deadline)
+		case .Closing:     consider(&needed, &min_dl, state.ctrl_want, state.close_op.deadline)
+		case .Open:
+			if state.rx.state == .Active { consider(&needed, &min_dl, state.rx_want, state.rx.deadline) }
+			if state.tx.state == .Active { consider(&needed, &min_dl, state.tx_want, state.tx.deadline) }
+		}
 	}
 
 	if needed == {} {
@@ -413,64 +395,63 @@ _openssl_sync_poll :: proc(state: ^_OpenSSL_Conn_State) {
 }
 
 _openssl_abort_tx_send :: #force_inline proc(state: ^_OpenSSL_Conn_State) {
-	if _, is_send := state.tx_data.(_Tx_Send); is_send && (.TX_Pending in state.flags || state.tx.n > 0) {
+	if _, is_send := state.tx_data.(_Tx_Send); is_send && (state.tx_want != {} || state.tx.n > 0) {
 		state.flags += {.TX_Corrupted}
-		state.flags -= {.TX_Pending}
 	}
 }
 
 _openssl_on_poll :: proc(op: ^nbio.Operation, state: ^_OpenSSL_Conn_State) {
 	state.poll_op = nil
-	if state.destroyed || op.poll.result == .Canceled { return }
+	if (.Destroyed in state.flags) || op.poll.result == .Canceled { return }
 
-	state.in_cb = true
+	state.flags += {.In_Callback}
 	defer {
-		state.in_cb = false
-		if state.destroyed { _openssl_free_state(state) } else { _openssl_sync_poll(state) }
+		state.flags -= {.In_Callback}
+		if .Destroyed in state.flags { _openssl_free_state(state) } else { _openssl_sync_poll(state) }
 	}
 
-	// Always sweep expired deadlines first (even when `result == .Ready` for the other
-	// direction) so a continuously ready `tx` cannot starve an expired `rx` timeout or vice versa.
-	if state.ctrl.state == .Handshake || state.ctrl.state == .Close {
-		if _, exp := nbio_tls._remaining_timeout(state.ctrl.deadline); exp {
-			_openssl_finish_ctrl(state, state.ctrl.state == .Handshake ? nbio_tls.TLS_Error.Handshake_Timeout : nil, false)
-		}
-	}
-	if !state.destroyed && state.rx.state == .Active {
-		if _, exp := nbio_tls._remaining_timeout(state.rx.deadline); exp {
-			_openssl_finish_io(state, &state.rx, false, 0, nbio_tls.TLS_Error.Timeout, false)
-		}
-	}
-	if !state.destroyed && state.tx.state == .Active {
-		if _, exp := nbio_tls._remaining_timeout(state.tx.deadline); exp {
-			_openssl_abort_tx_send(state)
-			_openssl_finish_io(state, &state.tx, true, state.tx.n, nbio_tls.TLS_Error.Timeout, false)
-		}
-	}
-	if state.destroyed { return }
+	switch state.phase {
+	case .Init, .Renegotiating, .Closed:
 
-	#partial switch op.poll.result {
-	case .Invalid_Argument:
-		if state.ctrl.state == .Handshake || state.ctrl.state == .Close {
-			_openssl_finish_ctrl(state, state.ctrl.state == .Handshake ? nbio_tls.TLS_Error.Handshake_Failed : nil, false)
+	case .Handshaking:
+		#partial switch op.poll.result {
+		case .Invalid_Argument: _openssl_finish_handshake(state, nbio_tls.TLS_Error.Handshake_Failed, false)
+		case .Timeout:          _openssl_finish_handshake(state, nbio_tls.TLS_Error.Handshake_Timeout, false)
+		case:
+			state.ctrl_want = {}
+			_openssl_step_handshake(state, false)
 		}
-		if !state.destroyed && state.rx.state == .Active { _openssl_finish_io(state, &state.rx, false, 0, nbio_tls.TLS_Error.Closed, false) }
-		if !state.destroyed && state.tx.state == .Active { _openssl_finish_io(state, &state.tx, true, state.tx.n, nbio_tls.TLS_Error.Closed, false) }
 
-	case .Ready, .Error:
-		ready := op.poll.ready if op.poll.result == .Ready else nbio.Poll_Events{.Receive, .Send}
-		if (state.ctrl.state == .Handshake || state.ctrl.state == .Close) && (state.ctrl.want & ready) != {} {
-			state.ctrl.want = {}
-			if state.ctrl.state == .Handshake { _openssl_step_handshake(state, false) } else { _openssl_step_close(state, false) }
+	case .Closing:
+		if op.poll.result == .Invalid_Argument || op.poll.result == .Timeout {
+			_openssl_finish_close(state, nil, false)
+		} else {
+			state.ctrl_want = {}
+			_openssl_step_close(state, false)
+		}
+
+	case .Open:
+		if op.poll.result == .Invalid_Argument {
+			if state.rx.state == .Active { _openssl_finish_io(state, &state.rx, false, 0, nbio_tls.TLS_Error.Closed, false) }
+			if (.Destroyed not_in state.flags) && state.tx.state == .Active {
+				_openssl_finish_io(state, &state.tx, true, state.tx.n, nbio_tls.TLS_Error.Closed, false)
+			}
 			return
 		}
-		if !state.destroyed && state.rx.state == .Active && (state.rx.want & ready) != {} {
-			state.rx.want = {}
-			_openssl_step_rx(state, false)
+
+		// Step each active direction if its event is ready OR its deadline expired
+		// (so a continuously ready TX cannot starve an expired RX timeout or vice versa).
+		ready := op.poll.ready if op.poll.result == .Ready else (nbio.Poll_Events{.Receive, .Send} if op.poll.result == .Error else {})
+		if state.rx.state == .Active {
+			if _, exp := nbio_tls._remaining_timeout(state.rx.deadline); exp || (state.rx_want & ready) != {} {
+				state.rx_want = {}
+				_openssl_step_rx(state, false)
+			}
 		}
-		if !state.destroyed && state.tx.state == .Active && (state.tx.want & ready) != {} {
-			state.tx.want = {}
-			_openssl_step_tx(state, false)
+		if (.Destroyed not_in state.flags) && state.tx.state == .Active {
+			if _, exp := nbio_tls._remaining_timeout(state.tx.deadline); exp || (state.tx_want & ready) != {} {
+				_openssl_step_tx(state, false)
+			}
 		}
 	}
 }
@@ -480,35 +461,39 @@ _openssl_on_poll :: proc(op: ^nbio.Operation, state: ^_OpenSSL_Conn_State) {
 _openssl_handshake :: proc(conn: ^nbio_tls.Connection, cb: nbio_tls.Callback, user_data: rawptr, timeout: time.Duration) {
 	if conn.handle == nil { if cb != nil { cb(conn, nbio_tls.TLS_Error.Closed, user_data) }; return }
 	state := (^_OpenSSL_Conn_State)(conn.handle)
-	assert(state.ctrl.state == .Idle, "concurrent or duplicate handshake on same TLS connection")
+	assert(state.phase == .Init && state.hs.state == .Idle, "concurrent or duplicate handshake on same TLS connection")
 
-	state.ctrl = {state = .Handshake, deadline = nbio_tls._deadline(timeout), op_conn = conn, cb = cb, ud = user_data}
+	state.conn = conn
+	state.hs   = {state = .Active, deadline = nbio_tls._deadline(timeout), cb = cb, ud = user_data}
+	if state.socket == {} {
+		_openssl_finish_handshake(state, nbio_tls.TLS_Error.Closed, true)
+		return
+	}
+	state.phase = .Handshaking
 	_openssl_step_handshake(state, true)
 	_openssl_sync_poll(state)
 }
 
 _openssl_step_handshake :: proc(state: ^_OpenSSL_Conn_State, defer_cb: bool) {
-	if _, exp := nbio_tls._remaining_timeout(state.ctrl.deadline); exp {
-		_openssl_finish_ctrl(state, nbio_tls.TLS_Error.Handshake_Timeout, defer_cb)
+	if _, exp := nbio_tls._remaining_timeout(state.hs.deadline); exp {
+		_openssl_finish_handshake(state, nbio_tls.TLS_Error.Handshake_Timeout, defer_cb)
 		return
 	}
 	ERR_clear_error()
 	_clear_os_socket_error()
 	ret := SSL_connect(state.ssl)
 	if ret == 1 {
-		state.flags += {.Handshaked}
-		_openssl_finish_ctrl(state, nil, defer_cb)
+		_openssl_finish_handshake(state, nil, defer_cb)
 		return
 	}
 
 	os_err  := _capture_os_socket_error()
 	ssl_err := SSL_get_error(state.ssl, ret)
 	#partial switch ssl_err {
-	case .Want_Read:  state.ctrl.want = {.Receive}
-	case .Want_Write: state.ctrl.want = {.Send}
+	case .Want_Read:  state.ctrl_want = {.Receive}
+	case .Want_Write: state.ctrl_want = {.Send}
 	case:
-		if ssl_err == .SSL || ssl_err == .Syscall { state.flags += {.Fatal_Error} }
-		_openssl_finish_ctrl(state, _map_openssl_error(state.ssl, ret, ssl_err, os_err, false, true), defer_cb)
+		_openssl_finish_handshake(state, _map_openssl_error(state.ssl, ret, ssl_err, os_err, false, true), defer_cb)
 	}
 }
 
@@ -517,8 +502,9 @@ _openssl_send :: proc(conn: ^nbio_tls.Connection, bufs: [][]byte, cb: nbio_tls.I
 	state := (^_OpenSSL_Conn_State)(conn.handle)
 	assert(state.tx.state == .Idle, "concurrent send/sendfile on same TLS connection; queue sends at a higher layer")
 
-	state.tx = {op_conn = conn, cb = cb, ud = user_data}
-	if state.socket == {} || (.Handshaked not_in state.flags) || (.TX_Corrupted in state.flags) {
+	state.conn = conn
+	state.tx   = {cb = cb, ud = user_data}
+	if state.socket == {} || state.phase != .Open || (.TX_Corrupted in state.flags) || (.Fatal in state.flags) {
 		_openssl_finish_io(state, &state.tx, true, 0, nbio_tls.TLS_Error.Closed, true)
 		return
 	}
@@ -540,9 +526,10 @@ _openssl_sendfile :: proc(conn: ^nbio_tls.Connection, file: nbio.Handle, offset,
 	state := (^_OpenSSL_Conn_State)(conn.handle)
 	assert(state.tx.state == .Idle, "concurrent send/sendfile on same TLS connection; queue sends at a higher layer")
 
-	state.tx = {op_conn = conn, cb = cb, ud = user_data}
+	state.conn = conn
+	state.tx   = {cb = cb, ud = user_data}
 	when ODIN_OS == .Linux || ODIN_OS == .FreeBSD {
-		if state.socket == {} || (.Handshaked not_in state.flags) || (.TX_Corrupted in state.flags) {
+		if state.socket == {} || state.phase != .Open || (.TX_Corrupted in state.flags) || (.Fatal in state.flags) {
 			_openssl_finish_io(state, &state.tx, true, 0, nbio_tls.TLS_Error.Closed, true)
 			return
 		}
@@ -582,15 +569,15 @@ _openssl_alpn_protocol :: proc(conn: ^nbio_tls.Connection) -> string {
 
 when ODIN_OS == .Linux || ODIN_OS == .FreeBSD {
 	_openssl_on_sendfile_stat :: proc(op: ^nbio.Operation, state: ^_OpenSSL_Conn_State) {
-		if state.destroyed || state.tx.state != .Active { return }
+		if (.Destroyed in state.flags) || state.tx.state != .Active { return }
 		sf, ok := &state.tx_data.(_Tx_Sendfile)
 		if !ok { return }
 		sf.stat_op = nil
 
-		state.in_cb = true
+		state.flags += {.In_Callback}
 		defer {
-			state.in_cb = false
-			if state.destroyed { _openssl_free_state(state) } else { _openssl_sync_poll(state) }
+			state.flags -= {.In_Callback}
+			if .Destroyed in state.flags { _openssl_free_state(state) } else { _openssl_sync_poll(state) }
 		}
 
 		if op.stat.err != nil || op.stat.type != .Regular {
@@ -608,31 +595,30 @@ _openssl_step_tx :: proc(state: ^_OpenSSL_Conn_State, defer_cb: bool) {
 		_openssl_finish_io(state, &state.tx, true, state.tx.n, nbio_tls.TLS_Error.Timeout, defer_cb)
 		return
 	}
+	state.tx_want = {}
 
 	switch &k in state.tx_data {
 	case _Tx_Send:
 		bufs := nbio_tls._buf_list_slice(&k.bufs)
 		for k.buf_idx < len(bufs) {
-			if k.buf_off >= len(bufs[k.buf_idx]) { k.buf_idx += 1; k.buf_off = 0; continue }
-			rem := bufs[k.buf_idx][k.buf_off:]
+			if len(bufs[k.buf_idx]) == 0 { k.buf_idx += 1; continue }
+			rem := bufs[k.buf_idx]
 			ERR_clear_error()
 			_clear_os_socket_error()
 			n := SSL_write(state.ssl, raw_data(rem), c.int(min(len(rem), int(max(i32)))))
-			if n > 0 { state.tx.n += int(n); k.buf_off += int(n); continue }
+			if n > 0 { state.tx.n += int(n); bufs[k.buf_idx] = rem[int(n):]; continue }
 
 			os_err  := _capture_os_socket_error()
 			ssl_err := SSL_get_error(state.ssl, n)
 			#partial switch ssl_err {
-			case .Want_Write: state.flags += {.TX_Pending}; state.tx.want = {.Send};    return
-			case .Want_Read:  state.flags += {.TX_Pending}; state.tx.want = {.Receive}; return
+			case .Want_Write: state.tx_want = {.Send};    return
+			case .Want_Read:  state.tx_want = {.Receive}; return
 			case:
-				if ssl_err == .SSL || ssl_err == .Syscall { state.flags += {.Fatal_Error, .TX_Corrupted} }
-				state.flags -= {.TX_Pending}
+				if ssl_err == .SSL || ssl_err == .Syscall { state.flags += {.Fatal, .TX_Corrupted} }
 				_openssl_finish_io(state, &state.tx, true, state.tx.n, _map_openssl_error(state.ssl, n, ssl_err, os_err, true, false), defer_cb)
 				return
 			}
 		}
-		state.flags -= {.TX_Pending}
 		_openssl_finish_io(state, &state.tx, true, state.tx.n, nil, defer_cb)
 
 	case _Tx_Sendfile:
@@ -653,10 +639,10 @@ _openssl_step_tx :: proc(state: ^_OpenSSL_Conn_State, defer_cb: bool) {
 				ssl_err := SSL_get_error(state.ssl, -1)
 				if ssl_err == .Syscall && _os_socket_error_is_interrupted(os_err) { continue }
 				if ssl_err == .Want_Write || (ssl_err == .Syscall && _os_socket_error_is_would_block(os_err)) {
-					state.tx.want = {.Send}; return
+					state.tx_want = {.Send}; return
 				}
-				if ssl_err == .Want_Read { state.tx.want = {.Receive}; return }
-				if ssl_err == .SSL || ssl_err == .Syscall { state.flags += {.Fatal_Error} }
+				if ssl_err == .Want_Read { state.tx_want = {.Receive}; return }
+				if ssl_err == .SSL || ssl_err == .Syscall { state.flags += {.Fatal, .TX_Corrupted} }
 				_openssl_finish_io(state, &state.tx, true, state.tx.n, _map_openssl_error(state.ssl, -1, ssl_err, os_err, true, false), defer_cb)
 				return
 			}
@@ -670,8 +656,9 @@ _openssl_recv :: proc(conn: ^nbio_tls.Connection, buf: []byte, cb: nbio_tls.IO_C
 	state := (^_OpenSSL_Conn_State)(conn.handle)
 	assert(state.rx.state == .Idle, "concurrent recv on same TLS connection")
 
-	state.rx = {op_conn = conn, cb = cb, ud = user_data}
-	if state.socket == {} || (.Handshaked not_in state.flags) {
+	state.conn = conn
+	state.rx   = {cb = cb, ud = user_data}
+	if state.socket == {} || state.phase != .Open || (.Fatal in state.flags) {
 		_openssl_finish_io(state, &state.rx, false, 0, nbio_tls.TLS_Error.Closed, true)
 		return
 	}
@@ -697,87 +684,80 @@ _openssl_step_rx :: proc(state: ^_OpenSSL_Conn_State, defer_cb: bool) {
 	os_err  := _capture_os_socket_error()
 	ssl_err := SSL_get_error(state.ssl, n)
 	#partial switch ssl_err {
-	case .Want_Read:  state.rx.want = {.Receive}
-	case .Want_Write: state.rx.want = {.Send}
+	case .Want_Read:  state.rx_want = {.Receive}
+	case .Want_Write: state.rx_want = {.Send}
 	case:
-		if ssl_err == .SSL || ssl_err == .Syscall { state.flags += {.Fatal_Error} }
+		if ssl_err == .SSL || ssl_err == .Syscall { state.flags += {.Fatal} }
 		_openssl_finish_io(state, &state.rx, false, 0, _map_openssl_error(state.ssl, n, ssl_err, os_err, false, false), defer_cb)
 	}
 }
 
-_openssl_cancel_slots :: proc(state: ^_OpenSSL_Conn_State, include_close: bool) {
+_openssl_cancel_active :: proc(state: ^_OpenSSL_Conn_State, include_close: bool) {
 	if state.poll_op != nil { nbio.remove(state.poll_op); state.poll_op = nil }
+	if state.tx.state == .Active { _openssl_abort_tx_send(state) }
+	state.ctrl_want, state.rx_want, state.tx_want = {}, {}, {}
 
-	if state.ctrl.state == .Handshake || (include_close && state.ctrl.state == .Close) {
-		_openssl_finish_ctrl(state, nbio_tls.TLS_Error.Canceled, true)
+	if state.hs.state == .Active {
+		_openssl_finish_cb(state, &state.hs, nbio_tls.TLS_Error.Canceled, true)
 	}
 	if state.rx.state == .Active {
 		_openssl_finish_io(state, &state.rx, false, 0, nbio_tls.TLS_Error.Canceled, true)
 	}
 	if state.tx.state == .Active {
-		_openssl_abort_tx_send(state)
 		_openssl_finish_io(state, &state.tx, true, state.tx.n, nbio_tls.TLS_Error.Canceled, true)
 	}
-}
-
-_openssl_preserve_ctrl_cb :: proc(state: ^_OpenSSL_Conn_State, cancel_active_hs: bool) {
-	if cancel_active_hs && state.ctrl.state == .Handshake {
-		if state.ctrl.cb != nil {
-			state.canceled_hs = {op_conn = state.ctrl.op_conn, cb = state.ctrl.cb, ud = state.ctrl.ud, err = nbio_tls.TLS_Error.Canceled}
-			_openssl_arm_defer(state)
-		}
-		state.ctrl = {}
-	} else if state.ctrl.state == .Done && state.ctrl.cb != nil {
-		state.canceled_hs = {op_conn = state.ctrl.op_conn, cb = state.ctrl.cb, ud = state.ctrl.ud, err = state.ctrl.err}
-		_openssl_arm_defer(state)
-		state.ctrl = {}
+	if include_close && state.close_op.state == .Active {
+		_openssl_finish_close(state, nbio_tls.TLS_Error.Canceled, true)
 	}
 }
 
 _openssl_cancel :: proc(conn: ^nbio_tls.Connection) {
-	if conn.handle == nil { return }
+	if conn == nil || conn.handle == nil { return }
 	state := (^_OpenSSL_Conn_State)(conn.handle)
-	_openssl_cancel_slots(state, true)
+	state.conn = conn
+	_openssl_cancel_active(state, include_close = true)
 }
 
 _openssl_close :: proc(conn: ^nbio_tls.Connection, cb: nbio_tls.Callback, user_data: rawptr, timeout: time.Duration) {
 	if conn.handle == nil { if cb != nil { cb(conn, nil, user_data) }; return }
 	state := (^_OpenSSL_Conn_State)(conn.handle)
+	state.conn = conn
 
-	if state.socket == {} {
-		_openssl_preserve_ctrl_cb(state, false)
-		state.ctrl = {op_conn = conn, cb = cb, ud = user_data}
-		_openssl_finish_ctrl(state, nil, true)
+	if state.socket == {} || state.phase == .Closed {
+		state.phase    = .Closed
+		state.close_op = {state = .Active, cb = cb, ud = user_data}
+		_openssl_finish_close(state, nil, true)
 		return
 	}
-	assert(state.ctrl.state != .Close, "duplicate close on same TLS connection")
+	assert(state.phase != .Closing, "duplicate close on same TLS connection")
 
 	// Per OpenSSL `SSL_shutdown(3)`, never call `SSL_shutdown` before handshake completes
 	// or after a fatal `SSL_ERROR_SSL` / `SSL_ERROR_SYSCALL` or aborted mid-record send.
-	can_shutdown := (.Handshaked in state.flags) && (.TX_Corrupted not_in state.flags) && (.Fatal_Error not_in state.flags)
-	_openssl_preserve_ctrl_cb(state, true)
-	_openssl_cancel_slots(state, false)
+	can_shutdown := (state.phase == .Open) && (.TX_Corrupted not_in state.flags) && (.Fatal not_in state.flags)
+	_openssl_cancel_active(state, include_close = false)
 
-	state.ctrl = {state = .Close, deadline = nbio_tls._deadline(timeout > 0 ? timeout : nbio_tls.DEFAULT_CLOSE_TIMEOUT), op_conn = conn, cb = cb, ud = user_data}
-	if !can_shutdown { _openssl_finish_ctrl(state, nil, true); return }
+	wait_dur       := timeout > 0 ? timeout : nbio_tls.DEFAULT_CLOSE_TIMEOUT
+	state.phase     = .Closing
+	state.close_op  = {state = .Active, deadline = nbio_tls._deadline(wait_dur), cb = cb, ud = user_data}
+	if !can_shutdown { _openssl_finish_close(state, nil, true); return }
 
 	_openssl_step_close(state, true)
 	_openssl_sync_poll(state)
 }
 
 _openssl_step_close :: proc(state: ^_OpenSSL_Conn_State, defer_cb: bool) {
-	if _, exp := nbio_tls._remaining_timeout(state.ctrl.deadline); exp {
-		_openssl_finish_ctrl(state, nil, defer_cb); return
+	if _, exp := nbio_tls._remaining_timeout(state.close_op.deadline); exp {
+		_openssl_finish_close(state, nil, defer_cb); return
 	}
 	ERR_clear_error()
 	_clear_os_socket_error()
 	ret := SSL_shutdown(state.ssl)
-	if ret >= 0 { _openssl_finish_ctrl(state, nil, defer_cb); return }
+	if ret >= 0 { _openssl_finish_close(state, nil, defer_cb); return }
 
 	#partial switch SSL_get_error(state.ssl, ret) {
-	case .Want_Write: state.ctrl.want = {.Send}
-	case .Want_Read:  state.ctrl.want = {.Receive}
-	case:             _openssl_finish_ctrl(state, nil, defer_cb)
+	case .Want_Write: state.ctrl_want = {.Send}
+	case .Want_Read:  state.ctrl_want = {.Receive}
+	case:             _openssl_finish_close(state, nil, defer_cb)
 	}
 }
 

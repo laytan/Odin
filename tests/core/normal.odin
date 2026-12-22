@@ -4,6 +4,7 @@ package tests_core
 @(require) import "c/libc"
 @(require) import "container"
 @(require) import "crypto/cert_store"
+@(require) import "crypto/tls"
 @(require) import "crypto/x509"
 @(require) import "diff"
 @(require) import "dynlib"

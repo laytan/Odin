@@ -196,7 +196,7 @@ test_pluggable_provider_vtable :: proc(t: ^testing.T) {
 _core_tls_backend :: proc() -> suite.Backend {
 	return {
 		name           = "core_tls",
-		caps           = {.Custom_CA, .ALPN},
+		caps           = {.Nonblocking, .Custom_CA, .ALPN},
 		min_server_ver = .TLS_1_3,
 		make_provider  = proc(opts: suite.Provider_Opts, allocator := context.allocator) -> (prov: nbio_tls.Provider, extra: rawptr, err: nbio_tls.Error) {
 			store: ^cert_store.Store
@@ -250,6 +250,11 @@ test_core_tls_handshake_timeout :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_core_tls_cancel_close_destroy_mid_handshake :: proc(t: ^testing.T) {
+	suite.run_cancel_close_destroy_mid_handshake(t, _core_tls_backend())
+}
+
+@(test)
 test_core_tls_echo_scatter_and_pipelined_sends :: proc(t: ^testing.T) {
 	suite.run_echo_scatter_and_pipelined_sends(t, _core_tls_backend())
 }
@@ -270,6 +275,11 @@ test_core_tls_nonfatal_recv_timeout :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_core_tls_cancel_and_destroy_mid_io :: proc(t: ^testing.T) {
+	suite.run_cancel_and_destroy_mid_io(t, _core_tls_backend())
+}
+
+@(test)
 test_core_tls_certificate_verification :: proc(t: ^testing.T) {
 	suite.run_certificate_verification(t, _core_tls_backend())
 }
@@ -277,6 +287,21 @@ test_core_tls_certificate_verification :: proc(t: ^testing.T) {
 @(test)
 test_core_tls_alpn :: proc(t: ^testing.T) {
 	suite.run_alpn_and_ip_san(t, _core_tls_backend())
+}
+
+@(test)
+test_core_tls_concurrent_connections :: proc(t: ^testing.T) {
+	suite.run_concurrent_connections(t, _core_tls_backend())
+}
+
+@(test)
+test_core_tls_send_timeout_at_zero_marks_tx_corrupted :: proc(t: ^testing.T) {
+	suite.run_send_timeout_at_zero_marks_tx_corrupted(t, _core_tls_backend())
+}
+
+@(test)
+test_core_tls_rx_timeout_not_starved_by_ready_tx :: proc(t: ^testing.T) {
+	suite.run_rx_timeout_not_starved_by_ready_tx(t, _core_tls_backend())
 }
 
 // --- `core_tls_provider`-specific tests ---
@@ -442,4 +467,221 @@ test_core_tls_stalled_recv_and_send_timeout :: proc(t: ^testing.T) {
 	testing.expect(t, ctx.recv_elapsed < time.Second)
 	testing.expect_value(t, ctx.send_err, nbio_tls.Error(nbio_tls.TLS_Error.Timeout))
 	testing.expect(t, ctx.send_elapsed < 3 * time.Second)
+}
+
+@(test)
+test_core_tls_engine_byte_by_byte_trickle :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 15 * time.Second)
+	srv, srv_ok := suite.test_server_start(t, .Echo_Clean_Close, num_conns = 1, min_ver = .TLS_1_3)
+	if !srv_ok { return }
+	defer suite.test_server_destroy(srv)
+
+	sock, derr := net.dial_tcp(srv.ep)
+	testing.expect_value(t, derr, nil)
+	if derr != nil { return }
+	defer net.close(sock)
+
+	eng: crypto_tls.Engine
+	ierr := crypto_tls.engine_init_client(&eng, {
+		host_name          = "localhost",
+		unsafe_skip_verify = true,
+	})
+	testing.expect_value(t, ierr, nil)
+	defer crypto_tls.engine_destroy(&eng)
+
+	in_buf  := make([dynamic]byte, 0, 4096)
+	defer delete(in_buf)
+	out_buf: [crypto_tls.ENGINE_MAX_ENCRYPT_OUT_SIZE]byte
+
+	send_all :: proc(sock: net.TCP_Socket, data: []byte) -> bool {
+		for off := 0; off < len(data); {
+			n, err := net.send_tcp(sock, data[off:])
+			if err == .Interrupted { continue }
+			if err != nil || n <= 0 { return false }
+			off += n
+		}
+		return true
+	}
+
+	// Drive the entire TLS 1.3 handshake feeding incoming wire bytes 1 byte at a time.
+	for {
+		status, consumed, produced, herr := crypto_tls.engine_handshake(&eng, in_buf[:], out_buf[:])
+		if consumed > 0 {
+			rem := len(in_buf) - consumed
+			copy(in_buf[:rem], in_buf[consumed:])
+			resize(&in_buf, rem)
+		}
+		if produced > 0 {
+			testing.expect(t, send_all(sock, out_buf[:produced]))
+		}
+		switch status {
+		case .Ok:
+			break
+		case .Want_Write:
+			continue
+		case .Want_Read:
+			b: [1]byte
+			n, rerr := net.recv_tcp(sock, b[:])
+			testing.expect_value(t, rerr, nil)
+			testing.expect_value(t, n, 1)
+			if rerr != nil || n != 1 { return }
+			append(&in_buf, b[0])
+			continue
+		case .Error:
+			testing.expect_value(t, herr, nil)
+			return
+		}
+		break
+	}
+
+	// Encrypt and send a multi-record payload (>16 KiB), then decrypt the echo 1 byte at a time.
+	PAYLOAD_LEN :: 20 * 1024
+	msg := make([]byte, PAYLOAD_LEN)
+	defer delete(msg)
+	for &v, i in msg { v = u8((i * 31 + 7) & 0xFF) }
+
+	for off := 0; off < len(msg); {
+		plain_n, wire_n, eerr := crypto_tls.engine_encrypt(&eng, out_buf[:], msg[off:])
+		testing.expect_value(t, eerr, nil)
+		if eerr != nil { return }
+		testing.expect(t, send_all(sock, out_buf[:wire_n]))
+		off += plain_n
+	}
+
+	echo := make([dynamic]byte, 0, PAYLOAD_LEN)
+	defer delete(echo)
+	for len(echo) < PAYLOAD_LEN {
+		status, consumed, plain, rerr := crypto_tls.engine_decrypt(&eng, in_buf[:])
+		if status == .Ok {
+			append(&echo, ..plain)
+		}
+		if consumed > 0 {
+			rem := len(in_buf) - consumed
+			copy(in_buf[:rem], in_buf[consumed:])
+			resize(&in_buf, rem)
+		}
+		switch status {
+		case .Ok:
+			continue
+		case .Want_Read:
+			b: [1]byte
+			n, serr := net.recv_tcp(sock, b[:])
+			testing.expect_value(t, serr, nil)
+			testing.expect_value(t, n, 1)
+			if serr != nil || n != 1 { return }
+			append(&in_buf, b[0])
+		case .Want_Write:
+			testing.fail(t)
+			return
+		case .Error:
+			testing.expect_value(t, rerr, nil)
+			return
+		}
+	}
+	testing.expect_value(t, len(echo), PAYLOAD_LEN)
+	testing.expect(t, string(echo[:]) == string(msg))
+
+	// Send Close_Notify and verify peer's Close_Notify arrives cleanly byte-by-byte.
+	cn_n, cn_err := crypto_tls.engine_close_notify(&eng, out_buf[:])
+	testing.expect_value(t, cn_err, nil)
+	testing.expect(t, cn_n > 0)
+	testing.expect(t, send_all(sock, out_buf[:cn_n]))
+
+	// Second close_notify is idempotent.
+	cn_n2, cn_err2 := crypto_tls.engine_close_notify(&eng, out_buf[:])
+	testing.expect_value(t, cn_err2, nil)
+	testing.expect_value(t, cn_n2, 0)
+
+	got_close_notify := false
+	for !got_close_notify {
+		status, consumed, _, derr := crypto_tls.engine_decrypt(&eng, in_buf[:])
+		if consumed > 0 {
+			rem := len(in_buf) - consumed
+			copy(in_buf[:rem], in_buf[consumed:])
+			resize(&in_buf, rem)
+		}
+		switch status {
+		case .Ok:
+			continue
+		case .Want_Read:
+			b: [1]byte
+			n, serr := net.recv_tcp(sock, b[:])
+			testing.expect_value(t, serr, nil)
+			testing.expect_value(t, n, 1)
+			if serr != nil || n != 1 { return }
+			append(&in_buf, b[0])
+		case .Want_Write:
+			testing.fail(t)
+			return
+		case .Error:
+			testing.expect_value(t, derr, crypto_tls.Error(crypto_tls.Protocol_Error.Close_Notify))
+			got_close_notify = (derr == crypto_tls.Error(crypto_tls.Protocol_Error.Close_Notify))
+		}
+	}
+	testing.expect(t, got_close_notify)
+}
+
+@(test)
+test_core_tls_blocking_socket_e2e :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 15 * time.Second)
+	srv, srv_ok := suite.test_server_start(t, .Echo_Clean_Close, num_conns = 1, min_ver = .TLS_1_3)
+	if !srv_ok { return }
+	defer suite.test_server_destroy(srv)
+
+	tcp, derr := net.dial_tcp(srv.ep)
+	testing.expect_value(t, derr, nil)
+	if derr != nil { return }
+
+	sock: crypto_tls.Socket
+	herr := crypto_tls.client_handshake(
+		&sock,
+		tcp,
+		"localhost",
+		alpn_protocols     = {.Http_1_1},
+		unsafe_skip_verify = true,
+	)
+	testing.expect_value(t, herr, nil)
+	if herr != nil {
+		net.close(tcp)
+		return
+	}
+	defer crypto_tls.close(&sock)
+
+	testing.expect_value(t, crypto_tls.alpn_protocol_string(sock.alpn_protocol), "http/1.1")
+
+	// Multi-record send + recv (>16 KiB).
+	PAYLOAD_LEN :: 24 * 1024
+	msg := make([]byte, PAYLOAD_LEN)
+	defer delete(msg)
+	for &v, i in msg { v = u8((i * 17 + 3) & 0xFF) }
+
+	sent, serr := crypto_tls.send(&sock, msg)
+	testing.expect_value(t, serr, nil)
+	testing.expect_value(t, sent, PAYLOAD_LEN)
+
+	got := make([]byte, PAYLOAD_LEN)
+	defer delete(got)
+	for off := 0; off < PAYLOAD_LEN; {
+		n, rerr := crypto_tls.recv(&sock, got[off:])
+		testing.expect_value(t, rerr, nil)
+		if rerr != nil || n <= 0 { break }
+		off += n
+	}
+	testing.expect(t, string(got) == string(msg))
+
+	// Non-fatal receive timeout preserves connection usability.
+	_ = net.set_option(sock.fd, .Receive_Timeout, 25 * time.Millisecond)
+	probe: [16]byte
+	_, terr := crypto_tls.recv(&sock, probe[:])
+	testing.expect(t, terr == crypto_tls.Error(net.TCP_Recv_Error.Timeout) || terr == crypto_tls.Error(net.TCP_Recv_Error.Would_Block))
+
+	_ = net.set_option(sock.fd, .Receive_Timeout, time.Duration(0))
+	ping := transmute([]byte)string("still-alive")
+	ps, pserr := crypto_tls.send(&sock, ping)
+	testing.expect_value(t, pserr, nil)
+	testing.expect_value(t, ps, len(ping))
+
+	pn, prerr := crypto_tls.recv(&sock, probe[:])
+	testing.expect_value(t, prerr, nil)
+	testing.expect_value(t, string(probe[:pn]), "still-alive")
 }
